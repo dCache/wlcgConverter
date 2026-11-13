@@ -1,0 +1,17 @@
+# Daily rotation of the trial output; install as /etc/logrotate.d/wlcg-trial-output.
+# The converter opens the output file for every record, so after the rename it starts a
+# new file by itself: no restart and no copytruncate needed.
+/var/lib/wlcg_converter/trial-output.json {
+    daily
+    dateext
+    rotate 60
+    compress
+    # yesterday's file is compressed one day later, after any last write has finished
+    delaycompress
+    missingok
+    notifempty
+    # the converter creates the new file itself, mode 0600 through the unit's UMask
+    nocreate
+    # the directory belongs to the service user and has mode 0700
+    su wlcgconverter wlcgconverter
+}
