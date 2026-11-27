@@ -52,6 +52,8 @@ def test_main_connects_to_the_broker_and_disconnects_at_the_end(monkeypatch, tmp
             calls.append(("disconnect",))
 
     class StoppedByCtrlC:
+        uncommitted = 0
+
         def __init__(self, **kwargs):
             pass
 

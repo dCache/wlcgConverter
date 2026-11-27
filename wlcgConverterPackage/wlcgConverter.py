@@ -21,6 +21,8 @@ from ipaddress import ip_address, ip_network
 import stomp
 import yaml
 from kafka import KafkaConsumer
+from kafka.errors import KafkaError
+from kafka.serializer import Deserializer
 
 from wlcg.config import Config, ConfigError
 from wlcg.schema import build_record
@@ -44,6 +46,13 @@ def decode_message(value):
     except (AttributeError, UnicodeDecodeError, ValueError):
         # raising here would kill the consumer loop, and a restart would hit the same offset
         return None
+
+
+class BillingDeserializer(Deserializer):
+    """decode_message() in the form kafka-python expects for value_deserializer."""
+
+    def deserialize(self, topic, headers, data):
+        return decode_message(data)
 
 
 def is_wanted(record, protocol):
@@ -220,6 +229,8 @@ class BillingConsumer:
 
     # set by main()'s signal handler; run() checks it between batches
     stopping = False
+    # messages read since the last commit; main() reports them when the loop stops on an error
+    uncommitted = 0
 
     def __init__(self, servers, topic, group_id, offset_reset='latest'):
         logger.info("Trying to connect to Kafka...")
@@ -230,7 +241,7 @@ class BillingConsumer:
                                       group_id=group_id,
                                       bootstrap_servers=servers,
                                       enable_auto_commit=False,
-                                      value_deserializer=decode_message)
+                                      value_deserializer=BillingDeserializer())
         logger.info("Connection to Kafka established.")
 
     def run(self, converter):
@@ -245,16 +256,25 @@ class BillingConsumer:
             batch = self.consumer.poll(timeout_ms=1000, max_records=KAFKA_BATCH_SIZE)
             if not batch:
                 continue
+            self.uncommitted = sum(len(messages) for messages in batch.values())
             for messages in batch.values():
                 for message in messages:
                     converter.process(message)
             converter.deliver()
             self.consumer.commit()
+            self.uncommitted = 0
         logger.info("Stopped after the last batch was committed.")
 
     def close(self):
         """Leave the consumer group; nothing is committed here."""
         self.consumer.close()
+
+
+def resend_note(consumer):
+    """What happens to the messages read since the last commit, for the final log line."""
+    if consumer.uncommitted:
+        return "the %d messages read since the last commit are read again at the next start" % consumer.uncommitted
+    return "no batch was in progress"
 
 
 def main():
@@ -326,15 +346,16 @@ def main():
         consumer.run(converter)
         consumer.close()
     except KeyboardInterrupt:
-        logger.info("Stopped at once by a second stop signal. The current batch was not committed in Kafka; "
-                    "its records are read again at the next start.")
+        logger.info("Stopped at once by a second stop signal; %s.", resend_note(consumer))
     except DeliveryError as e:
-        logger.error("Stopped: %s. The batch was not committed in Kafka; its records are read and "
-                     "sent again at the next start.", e)
+        logger.error("Stopped: %s; %s.", e, resend_note(consumer))
+        exit_code = 1
+    except KafkaError as e:
+        # an outage, not a bug: one line, since systemd retries every 30 s while it lasts
+        logger.error("Stopped: Kafka error: %s; %s.", e, resend_note(consumer))
         exit_code = 1
     except Exception:
-        logger.exception("Stopped by an unexpected error. The current batch was not committed in Kafka; "
-                         "its records are read again at the next start.")
+        logger.exception("Stopped by an unexpected error; %s.", resend_note(consumer))
         exit_code = 1
     finally:
         # disconnecting a lost connection would wait for a receipt that never comes

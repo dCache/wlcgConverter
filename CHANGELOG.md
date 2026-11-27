@@ -27,6 +27,8 @@
 - A record that cannot be converted is logged, by pnfsid, date and cell, and skipped.
 - A failing output, e.g. an unwritable local dump file, stops the converter with exit code 1 and a log message. v1 dropped such records silently, and did not send them to the broker either.
 - `systemctl stop` (SIGTERM) and Ctrl-C finish the batch in progress: its records are written, sent and committed in Kafka, then the converter exits with code 0. A second signal stops it at once. v1 was ended in the middle of a batch, which could cut the last line of the local dump and send records again after the restart.
+- A Kafka error that stops the converter, e.g. a timed-out offset commit, is logged in one line instead of a traceback. The last log line says how many messages read since the last commit are read again at the next start, or that no batch was in progress. Unexpected errors still log their traceback.
+- The Kafka value deserializer implements `kafka.serializer.Deserializer`, so kafka-python no longer logs a `DeprecationWarning` at startup.
 - The debug log no longer contains the raw billing record, which holds the user's DN and email.
 
 ### Installation
