@@ -33,8 +33,8 @@ def test_main_connects_to_the_broker_and_disconnects_at_the_end(monkeypatch, tmp
     calls = []
 
     class FakeStomp:
-        def __init__(self, hosts):
-            calls.append(("connection", hosts))
+        def __init__(self, hosts, heartbeats=(0, 0)):
+            calls.append(("connection", hosts, heartbeats))
 
         def set_listener(self, name, listener):
             calls.append(("listener", type(listener).__name__))
@@ -77,7 +77,7 @@ def test_main_connects_to_the_broker_and_disconnects_at_the_end(monkeypatch, tmp
 
     wlcgConverter.main()
     assert calls == [
-        ("connection", [("broker.example.org", 61123)]),
+        ("connection", [("broker.example.org", 61123)], (10000, 10000)),
         ("set_ssl", str(ca)),
         ("connect", ("u", "p")),
         ("listener", "AmqSender"),

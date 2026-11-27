@@ -33,6 +33,9 @@ logger = logging.getLogger('wlcgConverter')
 # Kafka messages read and confirmed together; one broker round trip per batch
 KAFKA_BATCH_SIZE = 500
 RECEIPT_TIMEOUT_SECONDS = 60
+# STOMP heart-beats in ms, both ways, if the broker agrees: a connection dropped without a
+# close (e.g. by a firewall) is noticed within 1.5 times that, not only at the next batch
+HEARTBEAT_MS = 10000
 
 
 class DeliveryError(Exception):
@@ -195,6 +198,12 @@ class AmqSender(stomp.ConnectionListener):
             self._problem = "the connection to the broker was lost"
             self._answered.set()
 
+    def on_heartbeat_timeout(self):
+        """stomp.py callback: no heart-beat from the broker in time; stomp.py has closed the connection."""
+        if not self._answered.is_set():
+            self._problem = "the broker sent no heart-beat in time"
+            self._answered.set()
+
 
 def connect_to_broker(conf):
     """
@@ -204,7 +213,7 @@ def connect_to_broker(conf):
     password. Config has checked these settings at startup.
     """
     broker = [(conf["amq_host"], int(conf["amq_port_tls"]))]
-    connection = stomp.Connection12(broker)
+    connection = stomp.Connection12(broker, heartbeats=(HEARTBEAT_MS, HEARTBEAT_MS))
 
     # ssl_version is left to stomp.py: its default (PROTOCOL_TLS_CLIENT) checks the host name,
     # while an explicit PROTOCOL_TLSv1_2 context does not. Without ca_certs, stomp.py skips

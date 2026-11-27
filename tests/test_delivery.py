@@ -47,6 +47,8 @@ class FakeStomp:
             self.listener.on_receipt(Frame({"receipt-id": "someone-else"}))
         elif self.broker == "disconnect":
             self.listener.on_disconnected()
+        elif self.broker == "no-heartbeat":
+            self.listener.on_heartbeat_timeout()
         elif self.broker == "error":
             self.listener.on_error(Frame({"message": "User is not authorized to write to: topic://x"}))
         # "silent": no answer at all
@@ -83,6 +85,7 @@ def test_nothing_pending_sends_nothing():
     ("silent", "did not confirm 2 records"),
     ("confirm-other", "did not confirm 2 records"),
     ("disconnect", "connection to the broker was lost"),
+    ("no-heartbeat", "no heart-beat in time"),
     ("error", "User is not authorized"),
     ("raise", "sending failed: socket closed"),
 ])
