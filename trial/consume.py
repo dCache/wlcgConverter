@@ -53,7 +53,7 @@ def main():
     # keep the order of our lines and kafka-python's (stderr) also when the output is piped
     sys.stdout.reconfigure(line_buffering=True)
 
-    brokers =[b.strip() for b in args.brokers.split(",") if b.strip()]
+    brokers = [b.strip() for b in args.brokers.split(",") if b.strip()]
     print("Connecting to %s ..." % ", ".join(brokers))
     try:
         consumer = KafkaConsumer(bootstrap_servers=brokers, group_id=None, enable_auto_commit=False,
