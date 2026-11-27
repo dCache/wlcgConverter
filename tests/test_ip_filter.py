@@ -34,7 +34,7 @@ def run(client, tmp_path, **overrides):
     settings.update(overrides)
     (tmp_path / "dump.json").unlink(missing_ok=True)       # one record per call
     amq = FakeAmq()
-    converter =wlcgConverter.WlcgConverter(make_config(**settings), amq)
+    converter = wlcgConverter.WlcgConverter(make_config(**settings), amq)
     converter.process(Message(billing_record(protocol={"host": client})))
     dumped = (tmp_path / "dump.json").read_text().splitlines()
     return len(amq.sent), len(dumped)
