@@ -11,8 +11,9 @@ connect_to_broker = wlcgConverter.connect_to_broker
 
 class FakeConnection:
 
-    def __init__(self, hosts):
+    def __init__(self, hosts, heartbeats=(0, 0)):
         self.hosts = hosts
+        self.heartbeats = heartbeats
         self.calls = []
 
     def set_ssl(self, **kwargs):
@@ -62,6 +63,11 @@ def test_password_is_only_sent_over_verified_tls(fake_stomp, files):
     assert [name for name, _ in conn.calls] == ["set_ssl", "connect"]
     assert conn.calls[0][1]["ca_certs"] == files["ca.pem"]
     assert conn.calls[1][1] == ("u", "p", )
+
+
+def test_the_connection_asks_for_heart_beats(fake_stomp, files):
+    conn = connect_to_broker(amq_conf(files, username="u", password="p"))
+    assert conn.heartbeats == (wlcgConverter.HEARTBEAT_MS, wlcgConverter.HEARTBEAT_MS)
 
 
 @pytest.mark.parametrize("missing", ["amq_host", "amq_topic", "amq_port_tls", "amq_ca_certs"])

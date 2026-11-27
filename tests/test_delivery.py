@@ -2,11 +2,14 @@
 
 import json
 import logging
+import signal
 import sys
 from collections import namedtuple
 
 import pytest
 import yaml
+from kafka.errors import KafkaTimeoutError
+from kafka.serializer import Deserializer
 
 import wlcgConverter
 from conftest import billing_record, make_config
@@ -44,6 +47,8 @@ class FakeStomp:
             self.listener.on_receipt(Frame({"receipt-id": "someone-else"}))
         elif self.broker == "disconnect":
             self.listener.on_disconnected()
+        elif self.broker == "no-heartbeat":
+            self.listener.on_heartbeat_timeout()
         elif self.broker == "error":
             self.listener.on_error(Frame({"message": "User is not authorized to write to: topic://x"}))
         # "silent": no answer at all
@@ -80,6 +85,7 @@ def test_nothing_pending_sends_nothing():
     ("silent", "did not confirm 2 records"),
     ("confirm-other", "did not confirm 2 records"),
     ("disconnect", "connection to the broker was lost"),
+    ("no-heartbeat", "no heart-beat in time"),
     ("error", "User is not authorized"),
     ("raise", "sending failed: socket closed"),
 ])
@@ -135,7 +141,11 @@ class FakeConsumer:
         return self.batches.pop(0)
 
     def commit(self):
+        if self.commit_error:
+            raise self.commit_error
         self.commits += 1
+
+    commit_error = None
 
 
 def kafka_batch(*records):
@@ -202,17 +212,71 @@ def test_without_send_data_the_batch_is_committed_after_the_dump(tmp_path):
     assert len(dump.read_text().splitlines()) == 2
 
 
+def test_a_stop_request_finishes_the_batch_in_progress(tmp_path):
+    dump = tmp_path / "out.json"
+    conf = make_config(local_dump=True, path_to_converted_json_file=str(dump))
+    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
+    consumer.consumer = FakeConsumer([kafka_batch(billing_record(), billing_record()), kafka_batch(billing_record())])
+    converter = wlcgConverter.WlcgConverter(conf)
+    process = converter.process
+
+    def process_while_stop_is_requested(message):
+        consumer.stopping = True        # as if SIGTERM arrived in the middle of the batch
+        process(message)
+
+    converter.process = process_while_stop_is_requested
+    consumer.run(converter)
+    assert consumer.consumer.commits == 1
+    assert len(dump.read_text().splitlines()) == 2
+    assert len(consumer.consumer.batches) == 1      # the next batch is left for the next start
+
+
+def test_the_loop_counts_the_messages_read_since_the_last_commit():
+    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
+    consumer.consumer = FakeConsumer([kafka_batch(billing_record()), kafka_batch(billing_record(), billing_record())])
+    converter = wlcgConverter.WlcgConverter(make_config())
+    consumer.consumer.batches.append({})
+    process = converter.process
+    seen = []
+
+    def process_and_look(message):
+        seen.append(consumer.uncommitted)
+        process(message)
+
+    converter.process = process_and_look
+    with pytest.raises(EndOfTest):
+        consumer.run(converter)
+    assert seen == [1, 2, 2]
+    assert consumer.uncommitted == 0        # everything read was committed
+
+
+def test_a_failed_commit_leaves_the_batch_counted():
+    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
+    consumer.consumer = FakeConsumer([kafka_batch(billing_record(), billing_record())])
+    consumer.consumer.commit_error = KafkaTimeoutError("commit timed out")
+    with pytest.raises(KafkaTimeoutError):
+        consumer.run(wlcgConverter.WlcgConverter(make_config()))
+    assert consumer.uncommitted == 2
+
+
+def test_the_deserializer_is_a_kafka_python_deserializer():
+    deserializer = wlcgConverter.BillingDeserializer()
+    assert isinstance(deserializer, Deserializer)
+    assert deserializer.deserialize("billing", [], b'{"msgType": "request"}') == {"msgType": "request"}
+    assert deserializer.deserialize("billing", [], b"not json") is None
+
+
 # --- main --------------------------------------------------------------------------------------
 
-def run_main(monkeypatch, tmp_path, failure):
+def run_main(monkeypatch, tmp_path, failure=None, consumer_class=None, uncommitted=0):
     class StoppingConsumer:
         def __init__(self, **kwargs):
-            pass
+            self.uncommitted = uncommitted
 
         def run(self, converter):
             raise failure
 
-    monkeypatch.setattr(wlcgConverter, "BillingConsumer", StoppingConsumer)
+    monkeypatch.setattr(wlcgConverter, "BillingConsumer", consumer_class or StoppingConsumer)
     monkeypatch.setattr(wlcgConverter, "load_registry", lambda url, cache_file: None)
     raw = {"kafka_broker_incoming": ["localhost:9092"], "topic": "t", "instance": "i",
            "server_site": "DESY-HH", "server_version": "10.2.5",
@@ -225,18 +289,66 @@ def run_main(monkeypatch, tmp_path, failure):
 
 def test_main_exits_1_when_a_batch_is_not_confirmed(monkeypatch, tmp_path, caplog):
     with caplog.at_level(logging.ERROR, logger="wlcgConverter"), pytest.raises(SystemExit) as exit_info:
-        run_main(monkeypatch, tmp_path, DeliveryError("the connection to the broker was lost"))
+        run_main(monkeypatch, tmp_path, DeliveryError("the connection to the broker was lost"), uncommitted=500)
     assert exit_info.value.code == 1
-    assert "connection to the broker was lost" in caplog.text
-    assert "not committed" in caplog.text
+    assert caplog.messages == ["Stopped: the connection to the broker was lost; "
+                               "the 500 messages read since the last commit are read again at the next start."]
 
 
-def test_main_exits_1_on_an_unexpected_error(monkeypatch, tmp_path, caplog):
+def test_main_logs_a_kafka_outage_in_one_line(monkeypatch, tmp_path, caplog):
     with caplog.at_level(logging.ERROR, logger="wlcgConverter"), pytest.raises(SystemExit) as exit_info:
-        run_main(monkeypatch, tmp_path, OSError("No space left on device"))
+        run_main(monkeypatch, tmp_path, KafkaTimeoutError("Timeout after 30000 ms"))
     assert exit_info.value.code == 1
+    assert caplog.messages == ["Stopped: Kafka error: KafkaTimeoutError: Timeout after 30000 ms; "
+                               "no batch was in progress."]
+    assert caplog.records[0].exc_info is None       # no traceback for an outage
+
+
+def test_main_exits_1_on_an_unexpected_error_with_a_traceback(monkeypatch, tmp_path, caplog):
+    with caplog.at_level(logging.ERROR, logger="wlcgConverter"), pytest.raises(SystemExit) as exit_info:
+        run_main(monkeypatch, tmp_path, OSError("No space left on device"), uncommitted=3)
+    assert exit_info.value.code == 1
+    assert caplog.messages == ["Stopped by an unexpected error; "
+                               "the 3 messages read since the last commit are read again at the next start."]
     assert "No space left on device" in caplog.text
+    assert caplog.records[0].exc_info is not None
 
 
 def test_ctrl_c_ends_main_normally(monkeypatch, tmp_path):
     run_main(monkeypatch, tmp_path, KeyboardInterrupt())
+
+
+def signalled_consumer(events, *signals):
+    """A consumer whose run() receives the given signals, then returns once stopping is set."""
+    class SignalledConsumer:
+        stopping = False
+        uncommitted = 0
+
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, converter):
+            for s in signals:
+                signal.raise_signal(s)
+            events.append(("run returned", self.stopping))
+
+        def close(self):
+            events.append(("close",))
+
+    return SignalledConsumer
+
+
+def test_sigterm_lets_main_finish_the_batch_and_exit_0(monkeypatch, tmp_path, caplog):
+    events = []
+    with caplog.at_level(logging.INFO, logger="wlcgConverter"):
+        run_main(monkeypatch, tmp_path, consumer_class=signalled_consumer(events, signal.SIGTERM))
+    assert events == [("run returned", True), ("close",)]
+    assert "Received SIGTERM: stopping after the current batch." in caplog.text
+
+
+def test_a_second_signal_stops_main_at_once(monkeypatch, tmp_path, caplog):
+    events = []
+    with caplog.at_level(logging.INFO, logger="wlcgConverter"):
+        run_main(monkeypatch, tmp_path, consumer_class=signalled_consumer(events, signal.SIGTERM, signal.SIGINT))
+    assert events == []
+    assert "Stopped at once by a second stop signal" in caplog.text

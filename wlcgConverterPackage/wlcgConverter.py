@@ -12,16 +12,19 @@ import argparse
 import json
 import logging
 import logging.config
+import signal
 import sys
 import threading
 import uuid
-from ipaddress import ip_address, ip_network
 
 import stomp
 import yaml
 from kafka import KafkaConsumer
+from kafka.errors import KafkaError
+from kafka.serializer import Deserializer
 
 from wlcg.config import Config, ConfigError
+from wlcg.net import match_networks, parse_ip
 from wlcg.schema import build_record
 from wlcg.scitags import load_registry
 
@@ -30,6 +33,9 @@ logger = logging.getLogger('wlcgConverter')
 # Kafka messages read and confirmed together; one broker round trip per batch
 KAFKA_BATCH_SIZE = 500
 RECEIPT_TIMEOUT_SECONDS = 60
+# STOMP heart-beats in ms, both ways, if the broker agrees: a connection dropped without a
+# close (e.g. by a firewall) is noticed within 1.5 times that, not only at the next batch
+HEARTBEAT_MS = 10000
 
 
 class DeliveryError(Exception):
@@ -43,6 +49,13 @@ def decode_message(value):
     except (AttributeError, UnicodeDecodeError, ValueError):
         # raising here would kill the consumer loop, and a restart would hit the same offset
         return None
+
+
+class BillingDeserializer(Deserializer):
+    """decode_message() in the form kafka-python expects for value_deserializer."""
+
+    def deserialize(self, topic, headers, data):
+        return decode_message(data)
 
 
 def is_wanted(record, protocol):
@@ -104,23 +117,16 @@ class WlcgConverter:
             self.sender.confirm()
 
     def _passes_ip_filter(self, billing):
-        """False when ip_filter_is_active and the client is in the IPv4 or the IPv6 filter subnet."""
+        """
+        False when ip_filter_is_active and the client is in a filter subnet (IPv4-mapped
+        addresses count as IPv4), or its address cannot be read: then it cannot be shown
+        to be outside them.
+        """
         if not self.conf["ip_filter_is_active"]:
             return True
-        client_ip = billing.get("moverInfo", {}).get("protocolInfo", {}).get("host")
-        return not self._ip_matches_subnet(client_ip, self.conf["ipv4_network_address"], self.conf["ipv4_cidr"]) \
-            and not self._ip_matches_subnet(client_ip, self.conf["ipv6_network_address"], self.conf["ipv6_cidr"])
-
-    def _ip_matches_subnet(self, client_ip, network_address, cidr):
-        """
-        True if client_ip is in network_address/cidr, e.g. "131.169.0.0" and "16".
-        An invalid address or subnet logs a warning and gives None, which counts as no match.
-        """
-        try:
-            subnet = ip_network(network_address + "/" + str(cidr))
-            return ip_address(client_ip) in subnet
-        except ValueError as e:
-            logger.warning("Invalid Argument: %s", e)
+        protocol_info = (billing.get("moverInfo") or {}).get("protocolInfo") or {}
+        client = parse_ip(protocol_info.get("host"))
+        return client is not None and match_networks(client, self.conf.ip_filter_networks) is None
 
 
 class AmqSender(stomp.ConnectionListener):
@@ -185,6 +191,12 @@ class AmqSender(stomp.ConnectionListener):
             self._problem = "the connection to the broker was lost"
             self._answered.set()
 
+    def on_heartbeat_timeout(self):
+        """stomp.py callback: no heart-beat from the broker in time; stomp.py has closed the connection."""
+        if not self._answered.is_set():
+            self._problem = "the broker sent no heart-beat in time"
+            self._answered.set()
+
 
 def connect_to_broker(conf):
     """
@@ -194,7 +206,7 @@ def connect_to_broker(conf):
     password. Config has checked these settings at startup.
     """
     broker = [(conf["amq_host"], int(conf["amq_port_tls"]))]
-    connection = stomp.Connection12(broker)
+    connection = stomp.Connection12(broker, heartbeats=(HEARTBEAT_MS, HEARTBEAT_MS))
 
     # ssl_version is left to stomp.py: its default (PROTOCOL_TLS_CLIENT) checks the host name,
     # while an explicit PROTOCOL_TLSv1_2 context does not. Without ca_certs, stomp.py skips
@@ -217,6 +229,11 @@ def connect_to_broker(conf):
 class BillingConsumer:
     """Reads the billing topic from Kafka in batches and commits a batch only after it is delivered."""
 
+    # set by main()'s signal handler; run() checks it between batches
+    stopping = False
+    # messages read since the last commit; main() reports them when the loop stops on an error
+    uncommitted = 0
+
     def __init__(self, servers, topic, group_id, offset_reset='latest'):
         logger.info("Trying to connect to Kafka...")
         # A failure here is raised to main(), which stops with a clear message instead of
@@ -226,7 +243,7 @@ class BillingConsumer:
                                       group_id=group_id,
                                       bootstrap_servers=servers,
                                       enable_auto_commit=False,
-                                      value_deserializer=decode_message)
+                                      value_deserializer=BillingDeserializer())
         logger.info("Connection to Kafka established.")
 
     def run(self, converter):
@@ -234,24 +251,39 @@ class BillingConsumer:
         Process Kafka messages batch by batch. A batch's offsets are committed only after
         its records are written and confirmed by the broker. Any error ends the loop before
         the commit, so after a restart the batch is read and sent again: a batch can arrive
-        twice, but no record is lost.
+        twice, but no record is lost. Returns once stopping is set, after the batch in
+        progress has been written, confirmed and committed.
         """
-        while True:
+        while not self.stopping:
             batch = self.consumer.poll(timeout_ms=1000, max_records=KAFKA_BATCH_SIZE)
             if not batch:
                 continue
+            self.uncommitted = sum(len(messages) for messages in batch.values())
             for messages in batch.values():
                 for message in messages:
                     converter.process(message)
             converter.deliver()
             self.consumer.commit()
+            self.uncommitted = 0
+        logger.info("Stopped after the last batch was committed.")
+
+    def close(self):
+        """Leave the consumer group; nothing is committed here."""
+        self.consumer.close()
+
+
+def resend_note(consumer):
+    """What happens to the messages read since the last commit, for the final log line."""
+    if consumer.uncommitted:
+        return "the %d messages read since the last commit are read again at the next start" % consumer.uncommitted
+    return "no batch was in progress"
 
 
 def main():
     """
     Start the converter. Exit codes: 2 for an invalid configuration (a restart cannot fix
     it), 1 when Kafka is unreachable at startup or a batch could not be delivered (a restart
-    reads the batch again), 0 after Ctrl-C.
+    reads the batch again), 0 after SIGTERM (systemctl stop) or Ctrl-C.
     """
     parser = argparse.ArgumentParser(
         description='Read dCache billing records from Kafka and send one WLCG transfer-monitoring '
@@ -298,19 +330,34 @@ def main():
         sender = AmqSender(connection)
 
     converter = WlcgConverter(conf, sender=sender, registry=registry)
-    # runs until Ctrl-C, or until a batch cannot be delivered
+
+    # SIGTERM and Ctrl-C only ask run() to stop, so the batch in progress is finished:
+    # no line of the local dump is cut and no batch is sent twice. A second signal stops at once.
+    def stop_after_batch(signum, frame):
+        if consumer.stopping:
+            raise KeyboardInterrupt()
+        consumer.stopping = True
+        logger.info("Received %s: stopping after the current batch.", signal.Signals(signum).name)
+
+    signal.signal(signal.SIGTERM, stop_after_batch)
+    signal.signal(signal.SIGINT, stop_after_batch)
+
+    # runs until a stop signal, or until a batch cannot be delivered
     exit_code = 0
     try:
         consumer.run(converter)
+        consumer.close()
     except KeyboardInterrupt:
-        logger.info("WlcgConverter was terminated by user (CTRL-C).")
+        logger.info("Stopped at once by a second stop signal; %s.", resend_note(consumer))
     except DeliveryError as e:
-        logger.error("Stopped: %s. The batch was not committed in Kafka; its records are read and "
-                     "sent again at the next start.", e)
+        logger.error("Stopped: %s; %s.", e, resend_note(consumer))
+        exit_code = 1
+    except KafkaError as e:
+        # an outage, not a bug: one line, since systemd retries every 30 s while it lasts
+        logger.error("Stopped: Kafka error: %s; %s.", e, resend_note(consumer))
         exit_code = 1
     except Exception:
-        logger.exception("Stopped by an unexpected error. The current batch was not committed in Kafka; "
-                         "its records are read again at the next start.")
+        logger.exception("Stopped by an unexpected error; %s.", resend_note(consumer))
         exit_code = 1
     finally:
         # disconnecting a lost connection would wait for a receipt that never comes

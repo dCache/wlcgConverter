@@ -96,3 +96,14 @@ def no_network(monkeypatch):
         raise AssertionError("a test tried to open a URL: %r" % (args[:1],))
 
     monkeypatch.setattr(urllib.request, "urlopen", refuse)
+
+
+@pytest.fixture(autouse=True)
+def restore_signal_handlers():
+    """main() installs its own SIGTERM/SIGINT handlers; give pytest its own back afterwards."""
+    import signal
+
+    saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    yield
+    for s, handler in saved.items():
+        signal.signal(s, handler)
