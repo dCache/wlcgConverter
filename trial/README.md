@@ -137,11 +137,12 @@ systemctl status wlcgConverter.service
 ```bash
 journalctl -u wlcgConverter.service -f                        # the log
 journalctl -u wlcgConverter.service --since today | grep -E "ERROR\] - (Stopped|Could not)"   # stops today
+journalctl -u wlcgConverter.service --since today | grep -c "\[kafka.*\[ERROR\]"              # Kafka errors today
 systemctl show -p NRestarts wlcgConverter.service             # restarts since the start
 ls -lh /var/lib/wlcg_converter/                               # output files and their size
 ```
 
-After a stop (exit code 1, e.g. Kafka unreachable), systemd starts it again after 30 seconds, and it continues where it stopped. The billing topic only keeps a few hours of messages, so **an outage longer than that loses records**. Check `NRestarts` and the stops at least daily.
+After a stop (exit code 1, e.g. Kafka unreachable at startup or a failed commit), systemd starts it again after 30 seconds, and it continues where it stopped. If Kafka goes away between batches, the converter does not stop: kafka-python keeps reconnecting and logs a few `[kafka...] - [ERROR]` lines every 10 seconds, and the converter carries on once Kafka is back. Such an outage shows only in the Kafka error count, not in `NRestarts`. The billing topic only keeps a few hours of messages, so **an outage longer than that loses records**. Check the stops, the Kafka errors and `NRestarts` at least daily.
 
 ### 5. Analyse
 

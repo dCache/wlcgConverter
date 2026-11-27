@@ -14,12 +14,14 @@ real DNs, e-mail addresses, IPs and paths: keep that file local and delete it af
 
 import argparse
 import json
+import logging
 import os
 import sys
 import time
 from collections import Counter
 
 from kafka import KafkaConsumer, TopicPartition
+from kafka.errors import KafkaError
 
 
 def summary_key(value):
@@ -45,7 +47,13 @@ def main():
     parser.add_argument("--dump", metavar="FILE", help="also write the raw messages to FILE, one per line")
     args = parser.parse_args()
 
-    brokers = [b.strip() for b in args.brokers.split(",") if b.strip()]
+    # kafka-python's own warnings and errors (timeouts, refused connections, the address it
+    # tried) say why a connection fails; without a handler Python would not show them
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    # keep the order of our lines and kafka-python's (stderr) also when the output is piped
+    sys.stdout.reconfigure(line_buffering=True)
+
+    brokers =[b.strip() for b in args.brokers.split(",") if b.strip()]
     print("Connecting to %s ..." % ", ".join(brokers))
     try:
         consumer = KafkaConsumer(bootstrap_servers=brokers, group_id=None, enable_auto_commit=False,
@@ -57,10 +65,20 @@ def main():
         sys.exit(1)
     print("Connected.")
 
-    partitions = consumer.partitions_for_topic(args.topic)
-    if not partitions:
-        print("Topic %r not found. Topics on this cluster: %s"
-              % (args.topic, ", ".join(sorted(consumer.topics())) or "none visible"), file=sys.stderr)
+    try:
+        partitions = consumer.partitions_for_topic(args.topic)
+        if not partitions:
+            print("Topic %r not found. Topics on this cluster: %s"
+                  % (args.topic, ", ".join(sorted(consumer.topics())) or "none visible"), file=sys.stderr)
+            consumer.close()
+            sys.exit(1)
+    except KafkaError as e:
+        # connected to one broker, but the topic's metadata did not come: often a broker
+        # address handed out by the cluster that this host cannot reach
+        print("Could not look up topic %r: %s" % (args.topic, e), file=sys.stderr)
+        print("The bootstrap broker answered, but the cluster's metadata did not arrive. Check that every "
+              "broker name it hands out (see the messages above) resolves and can be reached from this host.",
+              file=sys.stderr)
         consumer.close()
         sys.exit(1)
     # all partitions, read from the end: only messages that arrive from now on
