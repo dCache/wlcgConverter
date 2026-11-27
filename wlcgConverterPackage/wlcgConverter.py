@@ -12,6 +12,7 @@ import argparse
 import json
 import logging
 import logging.config
+import signal
 import sys
 import threading
 import uuid
@@ -217,6 +218,9 @@ def connect_to_broker(conf):
 class BillingConsumer:
     """Reads the billing topic from Kafka in batches and commits a batch only after it is delivered."""
 
+    # set by main()'s signal handler; run() checks it between batches
+    stopping = False
+
     def __init__(self, servers, topic, group_id, offset_reset='latest'):
         logger.info("Trying to connect to Kafka...")
         # A failure here is raised to main(), which stops with a clear message instead of
@@ -234,9 +238,10 @@ class BillingConsumer:
         Process Kafka messages batch by batch. A batch's offsets are committed only after
         its records are written and confirmed by the broker. Any error ends the loop before
         the commit, so after a restart the batch is read and sent again: a batch can arrive
-        twice, but no record is lost.
+        twice, but no record is lost. Returns once stopping is set, after the batch in
+        progress has been written, confirmed and committed.
         """
-        while True:
+        while not self.stopping:
             batch = self.consumer.poll(timeout_ms=1000, max_records=KAFKA_BATCH_SIZE)
             if not batch:
                 continue
@@ -245,13 +250,18 @@ class BillingConsumer:
                     converter.process(message)
             converter.deliver()
             self.consumer.commit()
+        logger.info("Stopped after the last batch was committed.")
+
+    def close(self):
+        """Leave the consumer group; nothing is committed here."""
+        self.consumer.close()
 
 
 def main():
     """
     Start the converter. Exit codes: 2 for an invalid configuration (a restart cannot fix
     it), 1 when Kafka is unreachable at startup or a batch could not be delivered (a restart
-    reads the batch again), 0 after Ctrl-C.
+    reads the batch again), 0 after SIGTERM (systemctl stop) or Ctrl-C.
     """
     parser = argparse.ArgumentParser(
         description='Read dCache billing records from Kafka and send one WLCG transfer-monitoring '
@@ -298,12 +308,26 @@ def main():
         sender = AmqSender(connection)
 
     converter = WlcgConverter(conf, sender=sender, registry=registry)
-    # runs until Ctrl-C, or until a batch cannot be delivered
+
+    # SIGTERM and Ctrl-C only ask run() to stop, so the batch in progress is finished:
+    # no line of the local dump is cut and no batch is sent twice. A second signal stops at once.
+    def stop_after_batch(signum, frame):
+        if consumer.stopping:
+            raise KeyboardInterrupt()
+        consumer.stopping = True
+        logger.info("Received %s: stopping after the current batch.", signal.Signals(signum).name)
+
+    signal.signal(signal.SIGTERM, stop_after_batch)
+    signal.signal(signal.SIGINT, stop_after_batch)
+
+    # runs until a stop signal, or until a batch cannot be delivered
     exit_code = 0
     try:
         consumer.run(converter)
+        consumer.close()
     except KeyboardInterrupt:
-        logger.info("WlcgConverter was terminated by user (CTRL-C).")
+        logger.info("Stopped at once by a second stop signal. The current batch was not committed in Kafka; "
+                    "its records are read again at the next start.")
     except DeliveryError as e:
         logger.error("Stopped: %s. The batch was not committed in Kafka; its records are read and "
                      "sent again at the next start.", e)

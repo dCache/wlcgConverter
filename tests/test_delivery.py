@@ -2,6 +2,7 @@
 
 import json
 import logging
+import signal
 import sys
 from collections import namedtuple
 
@@ -202,9 +203,28 @@ def test_without_send_data_the_batch_is_committed_after_the_dump(tmp_path):
     assert len(dump.read_text().splitlines()) == 2
 
 
+def test_a_stop_request_finishes_the_batch_in_progress(tmp_path):
+    dump = tmp_path / "out.json"
+    conf = make_config(local_dump=True, path_to_converted_json_file=str(dump))
+    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
+    consumer.consumer = FakeConsumer([kafka_batch(billing_record(), billing_record()), kafka_batch(billing_record())])
+    converter = wlcgConverter.WlcgConverter(conf)
+    process = converter.process
+
+    def process_while_stop_is_requested(message):
+        consumer.stopping = True        # as if SIGTERM arrived in the middle of the batch
+        process(message)
+
+    converter.process = process_while_stop_is_requested
+    consumer.run(converter)
+    assert consumer.consumer.commits == 1
+    assert len(dump.read_text().splitlines()) == 2
+    assert len(consumer.consumer.batches) == 1      # the next batch is left for the next start
+
+
 # --- main --------------------------------------------------------------------------------------
 
-def run_main(monkeypatch, tmp_path, failure):
+def run_main(monkeypatch, tmp_path, failure=None, consumer_class=None):
     class StoppingConsumer:
         def __init__(self, **kwargs):
             pass
@@ -212,7 +232,7 @@ def run_main(monkeypatch, tmp_path, failure):
         def run(self, converter):
             raise failure
 
-    monkeypatch.setattr(wlcgConverter, "BillingConsumer", StoppingConsumer)
+    monkeypatch.setattr(wlcgConverter, "BillingConsumer", consumer_class or StoppingConsumer)
     monkeypatch.setattr(wlcgConverter, "load_registry", lambda url, cache_file: None)
     raw = {"kafka_broker_incoming": ["localhost:9092"], "topic": "t", "instance": "i",
            "server_site": "DESY-HH", "server_version": "10.2.5",
@@ -240,3 +260,38 @@ def test_main_exits_1_on_an_unexpected_error(monkeypatch, tmp_path, caplog):
 
 def test_ctrl_c_ends_main_normally(monkeypatch, tmp_path):
     run_main(monkeypatch, tmp_path, KeyboardInterrupt())
+
+
+def signalled_consumer(events, *signals):
+    """A consumer whose run() receives the given signals, then returns once stopping is set."""
+    class SignalledConsumer:
+        stopping = False
+
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, converter):
+            for s in signals:
+                signal.raise_signal(s)
+            events.append(("run returned", self.stopping))
+
+        def close(self):
+            events.append(("close",))
+
+    return SignalledConsumer
+
+
+def test_sigterm_lets_main_finish_the_batch_and_exit_0(monkeypatch, tmp_path, caplog):
+    events = []
+    with caplog.at_level(logging.INFO, logger="wlcgConverter"):
+        run_main(monkeypatch, tmp_path, consumer_class=signalled_consumer(events, signal.SIGTERM))
+    assert events == [("run returned", True), ("close",)]
+    assert "Received SIGTERM: stopping after the current batch." in caplog.text
+
+
+def test_a_second_signal_stops_main_at_once(monkeypatch, tmp_path, caplog):
+    events = []
+    with caplog.at_level(logging.INFO, logger="wlcgConverter"):
+        run_main(monkeypatch, tmp_path, consumer_class=signalled_consumer(events, signal.SIGTERM, signal.SIGINT))
+    assert events == []
+    assert "Stopped at once by a second stop signal" in caplog.text

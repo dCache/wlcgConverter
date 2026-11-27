@@ -26,6 +26,7 @@
 - Kafka messages that are not JSON, or not a billing record, are skipped. In v1 a message that was not JSON stopped the converter.
 - A record that cannot be converted is logged, by pnfsid, date and cell, and skipped.
 - A failing output, e.g. an unwritable local dump file, stops the converter with exit code 1 and a log message. v1 dropped such records silently, and did not send them to the broker either.
+- `systemctl stop` (SIGTERM) and Ctrl-C finish the batch in progress: its records are written, sent and committed in Kafka, then the converter exits with code 0. A second signal stops it at once. v1 was ended in the middle of a batch, which could cut the last line of the local dump and send records again after the restart.
 - The debug log no longer contains the raw billing record, which holds the user's DN and email.
 
 ### Installation
