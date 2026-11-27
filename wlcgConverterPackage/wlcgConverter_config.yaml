@@ -18,10 +18,10 @@ amq_topic: "/topic/xrootd.dcache"                       #(obligatory if send_dat
 
 #config::ip_filter :
 ip_filter_is_active: False                             #(optional)<------configure if ip filtering of specified subnets is desired. (optional)
-ipv4_network_address :                           #if <ip_filter_is_active> is set to True, a ipv4 network base address MUST be provided. E.g.: '123.456.0.0'
-ipv4_cidr :                                                   #if <ip_filter_is_active> is set to True, a netmask in cidr notation MUST be provided. E.g.: '16'
-ipv6_network_address :                          #if <ip_filter_is_active> is set to True, a ipv6 network base address MUST be provided. E.g.: '1234:456:700::'
-ipv6_cidr :                                                 #if <ip_filter_is_active> is set to True, a  netmask in cidr notation MUST be provided. E.g.: '48'
+ipv4_network_address :                           #if <ip_filter_is_active> is set to True, set an ipv4 subnet, an ipv6 subnet or both, each as address and cidr. E.g.: '192.0.2.0'
+ipv4_cidr :                                                   #netmask of the ipv4 subnet in cidr notation. E.g.: '24'
+ipv6_network_address :                          #base address of the ipv6 subnet. E.g.: '2001:db8::'
+ipv6_cidr :                                                 #netmask of the ipv6 subnet in cidr notation. E.g.: '32'. Invalid subnets stop the converter at startup (exit code 2)
 
 #config::options :
 protocol: "Xrootd"                                     #(optional) default: Xrootd; billing records of other protocols are skipped

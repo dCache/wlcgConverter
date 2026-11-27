@@ -45,6 +45,7 @@ class Config(dict):
         self.storage_instance = self._string("storage_instance", str(self.get("instance", "")))
         self.local_networks = self._networks("local_networks")
         self.strip_prefixes = self._prefixes("file_name_strip_prefixes")
+        self.ip_filter_networks = self._ip_filter_networks()
 
         self.scitags_url = self._string("scitags_url", DEFAULT_SCITAGS_URL)
         if not self.scitags_url.startswith("https://"):
@@ -103,6 +104,33 @@ class Config(dict):
             return [parse_network(cidr) for cidr in cidrs]
         except ValueError as e:
             raise ConfigError("'%s': %s" % (key, e))
+
+    def _ip_filter_networks(self):
+        """
+        The v1 IP filter subnets as ip_network objects; [] when the filter is off. One family
+        is enough; a half-set family, a wrong family or no subnet at all is an error.
+        """
+        if not self["ip_filter_is_active"]:
+            return []
+        networks = []
+        for version in (4, 6):
+            address_key, cidr_key = "ipv%d_network_address" % version, "ipv%d_cidr" % version
+            given = [key for key in (address_key, cidr_key) if key in self]
+            if not given:
+                continue
+            if len(given) == 1:
+                raise ConfigError("'%s' and '%s' must be set together" % (address_key, cidr_key))
+            try:
+                network = parse_network("%s/%s" % (self[address_key], self[cidr_key]))
+            except ValueError as e:
+                raise ConfigError("'%s', '%s': %s" % (address_key, cidr_key, e))
+            if network.version != version:
+                raise ConfigError("'%s' must be an IPv%d address, got %r" % (address_key, version, self[address_key]))
+            networks.append(network)
+        if not networks:
+            raise ConfigError("ip_filter_is_active is True: set ipv4_network_address and ipv4_cidr, "
+                              "or ipv6_network_address and ipv6_cidr, or both")
+        return networks
 
     def _prefixes(self, key):
         """The setting as a list of absolute paths, trailing '/' removed, longest first."""

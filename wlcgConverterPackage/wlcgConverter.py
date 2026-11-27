@@ -16,7 +16,6 @@ import signal
 import sys
 import threading
 import uuid
-from ipaddress import ip_address, ip_network
 
 import stomp
 import yaml
@@ -25,6 +24,7 @@ from kafka.errors import KafkaError
 from kafka.serializer import Deserializer
 
 from wlcg.config import Config, ConfigError
+from wlcg.net import match_networks, parse_ip
 from wlcg.schema import build_record
 from wlcg.scitags import load_registry
 
@@ -117,23 +117,16 @@ class WlcgConverter:
             self.sender.confirm()
 
     def _passes_ip_filter(self, billing):
-        """False when ip_filter_is_active and the client is in the IPv4 or the IPv6 filter subnet."""
+        """
+        False when ip_filter_is_active and the client is in a filter subnet (IPv4-mapped
+        addresses count as IPv4), or its address cannot be read: then it cannot be shown
+        to be outside them.
+        """
         if not self.conf["ip_filter_is_active"]:
             return True
-        client_ip = billing.get("moverInfo", {}).get("protocolInfo", {}).get("host")
-        return not self._ip_matches_subnet(client_ip, self.conf["ipv4_network_address"], self.conf["ipv4_cidr"]) \
-            and not self._ip_matches_subnet(client_ip, self.conf["ipv6_network_address"], self.conf["ipv6_cidr"])
-
-    def _ip_matches_subnet(self, client_ip, network_address, cidr):
-        """
-        True if client_ip is in network_address/cidr, e.g. "131.169.0.0" and "16".
-        An invalid address or subnet logs a warning and gives None, which counts as no match.
-        """
-        try:
-            subnet = ip_network(network_address + "/" + str(cidr))
-            return ip_address(client_ip) in subnet
-        except ValueError as e:
-            logger.warning("Invalid Argument: %s", e)
+        protocol_info = (billing.get("moverInfo") or {}).get("protocolInfo") or {}
+        client = parse_ip(protocol_info.get("host"))
+        return client is not None and match_networks(client, self.conf.ip_filter_networks) is None
 
 
 class AmqSender(stomp.ConnectionListener):
