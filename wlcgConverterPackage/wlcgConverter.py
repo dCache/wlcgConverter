@@ -226,13 +226,40 @@ def connect_to_broker(conf):
     return connection
 
 
-class BillingConsumer:
-    """Reads the billing topic from Kafka in batches and commits a batch only after it is delivered."""
+class BatchSource:
+    """
+    Where billing messages come from. Subclasses give poll() (a list of messages, each with
+    the decoded billing record as .value), commit() and close(); run() is the same for all.
+    """
 
     # set by main()'s signal handler; run() checks it between batches
     stopping = False
     # messages read since the last commit; main() reports them when the loop stops on an error
     uncommitted = 0
+
+    def run(self, converter):
+        """
+        Process messages batch by batch. A batch is committed only after its records are
+        written and confirmed by the broker. Any error ends the loop before the commit, so
+        after a restart the batch is read and sent again: a batch can arrive twice, but no
+        record is lost. Returns once stopping is set, after the batch in progress has been
+        written, confirmed and committed.
+        """
+        while not self.stopping:
+            batch = self.poll()
+            if not batch:
+                continue
+            self.uncommitted = len(batch)
+            for message in batch:
+                converter.process(message)
+            converter.deliver()
+            self.commit()
+            self.uncommitted = 0
+        logger.info("Stopped after the last batch was committed.")
+
+
+class BillingConsumer(BatchSource):
+    """Reads the billing topic from Kafka in batches and commits a batch only after it is delivered."""
 
     def __init__(self, servers, topic, group_id, offset_reset='latest'):
         logger.info("Trying to connect to Kafka...")
@@ -246,26 +273,14 @@ class BillingConsumer:
                                       value_deserializer=BillingDeserializer())
         logger.info("Connection to Kafka established.")
 
-    def run(self, converter):
-        """
-        Process Kafka messages batch by batch. A batch's offsets are committed only after
-        its records are written and confirmed by the broker. Any error ends the loop before
-        the commit, so after a restart the batch is read and sent again: a batch can arrive
-        twice, but no record is lost. Returns once stopping is set, after the batch in
-        progress has been written, confirmed and committed.
-        """
-        while not self.stopping:
-            batch = self.consumer.poll(timeout_ms=1000, max_records=KAFKA_BATCH_SIZE)
-            if not batch:
-                continue
-            self.uncommitted = sum(len(messages) for messages in batch.values())
-            for messages in batch.values():
-                for message in messages:
-                    converter.process(message)
-            converter.deliver()
-            self.consumer.commit()
-            self.uncommitted = 0
-        logger.info("Stopped after the last batch was committed.")
+    def poll(self):
+        """Up to KAFKA_BATCH_SIZE messages of all partitions; waits at most 1 s for the first."""
+        batch = self.consumer.poll(timeout_ms=1000, max_records=KAFKA_BATCH_SIZE)
+        return [message for messages in batch.values() for message in messages]
+
+    def commit(self):
+        """Commit the offsets of everything polled so far."""
+        self.consumer.commit()
 
     def close(self):
         """Leave the consumer group; nothing is committed here."""
