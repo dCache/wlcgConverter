@@ -2,6 +2,7 @@
 
 import os
 
+from . import files
 from .net import parse_network
 
 
@@ -18,7 +19,8 @@ SWITCH_DEFAULTS = {
     "ip_filter_is_active": False,
 }
 
-KAFKA_KEYS = ("kafka_broker_incoming", "topic", "instance")
+INPUTS = ("kafka", "file")
+KAFKA_KEYS = ("kafka_broker_incoming", "topic")
 AMQ_KEYS = ("amq_host", "amq_topic", "amq_port_tls", "amq_ca_certs")
 DEFAULT_SCITAGS_URL = "https://scitags.org/api.json"
 
@@ -60,8 +62,15 @@ class Config(dict):
             if not isinstance(self[key], bool):
                 raise ConfigError("'%s' must be True or False, got %r" % (key, self[key]))
         self["protocol"] = self._string("protocol", "Xrootd")
+        self["input"] = self._string("input", "kafka")
+        if self["input"] not in INPUTS:
+            raise ConfigError("'input' must be one of %s, got %r" % (", ".join(INPUTS), self["input"]))
 
-        missing = [key for key in KAFKA_KEYS if key not in self]
+        missing = [key for key in KAFKA_KEYS if key not in self] if self["input"] == "kafka" else []
+        if self["input"] == "file" and "billing_dir" not in self:
+            missing.append("billing_dir")
+        if "instance" not in self:
+            missing.append("instance")
         if self["local_dump"] and "path_to_converted_json_file" not in self:
             missing.append("path_to_converted_json_file")
         if self["send_data"]:
@@ -78,6 +87,22 @@ class Config(dict):
             for key in ("amq_ca_certs", "path_to_cert", "path_to_key"):
                 if key in self and not os.path.isfile(str(self[key])):
                     raise ConfigError("'%s': no such file: %s" % (key, self[key]))
+
+        if self["input"] == "file":
+            self._check_file_input()
+
+    def _check_file_input(self):
+        """The billing directory must be readable and the folder of the read positions writable."""
+        billing_dir = str(self["billing_dir"])
+        if not os.path.isdir(billing_dir):
+            raise ConfigError("'billing_dir': no such directory: %s" % billing_dir)
+        if not os.access(billing_dir, os.R_OK | os.X_OK):
+            raise ConfigError("'billing_dir': %s is not readable by this user" % billing_dir)
+        self["billing_dir"] = billing_dir
+        folder = os.path.dirname(files.POSITIONS_FILE)
+        if not (os.path.isdir(folder) and os.access(folder, os.W_OK | os.X_OK)):
+            raise ConfigError("the read positions are kept in %s: that folder must exist and be writable "
+                              "by this user" % folder)
 
     def _string(self, key, default):
         """The setting as a stripped string, default if it is absent or blank."""

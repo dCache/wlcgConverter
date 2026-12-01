@@ -151,3 +151,47 @@ def test_main_exits_2_on_bad_config(tmp_path, monkeypatch, caplog):
         wlcgConverter.main()
     assert exit_info.value.code == 2
     assert "server_site" in caplog.text
+
+
+# --- input: file ---------------------------------------------------------------------------------
+
+@pytest.fixture
+def file_input(tmp_path, monkeypatch):
+    """A readable billing directory and a writable folder for the read positions."""
+    from wlcg import files
+    (tmp_path / "billing").mkdir()
+    (tmp_path / "state").mkdir()
+    monkeypatch.setattr(files, "POSITIONS_FILE", str(tmp_path / "state" / "billing_positions.json"))
+    return dict(input="file", billing_dir=str(tmp_path / "billing"), instance="cms",
+                server_site="DESY-HH", server_version="10.2.5")
+
+
+def test_input_defaults_to_kafka():
+    assert make()["input"] == "kafka"
+
+
+def test_input_must_be_kafka_or_file():
+    with pytest.raises(ConfigError, match="'input' must be one of kafka, file, got 'files'"):
+        make(input="files")
+
+
+def test_file_input_needs_no_kafka_settings(file_input):
+    conf = Config(file_input)
+    assert (conf["input"], conf["billing_dir"]) == ("file", file_input["billing_dir"])
+
+
+def test_file_input_needs_billing_dir_and_instance(file_input):
+    with pytest.raises(ConfigError, match="obligatory settings missing: billing_dir, instance"):
+        Config(dict(file_input, billing_dir=None, instance=None))
+
+
+def test_billing_dir_must_exist(file_input, tmp_path):
+    with pytest.raises(ConfigError, match="'billing_dir': no such directory"):
+        Config(dict(file_input, billing_dir=str(tmp_path / "nowhere")))
+
+
+def test_the_positions_folder_must_exist(file_input, tmp_path, monkeypatch):
+    from wlcg import files
+    monkeypatch.setattr(files, "POSITIONS_FILE", str(tmp_path / "missing" / "billing_positions.json"))
+    with pytest.raises(ConfigError, match="must exist and be writable"):
+        Config(file_input)

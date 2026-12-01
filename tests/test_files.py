@@ -296,3 +296,97 @@ def test_a_file_with_unread_lines_is_kept_however_old(billing_dir, positions):
     src.commit()
     assert "2026/11/billing-2026.11.20" in saved(positions)
     assert ids(src.poll()) == [2]
+
+
+# --- main() with input: file -----------------------------------------------------------------------
+
+def run_main(monkeypatch, tmp_path, billing_dir, positions, poll=None):
+    """main() with input: file and a local dump; the first poll also asks the loop to stop."""
+    import sys
+
+    import yaml
+
+    import wlcgConverter
+
+    monkeypatch.setattr(files, "POSITIONS_FILE", positions)
+    monkeypatch.setattr(wlcgConverter, "load_registry", lambda url, cache_file: None)
+    real_poll = poll or wlcgConverter.BillingFileSource.poll
+
+    def poll_once(self):
+        self.stopping = True
+        return real_poll(self)
+
+    monkeypatch.setattr(wlcgConverter.BillingFileSource, "poll", poll_once)
+    dump = tmp_path / "dump.json"
+    raw = {"input": "file", "billing_dir": billing_dir, "instance": "cms",
+           "server_site": "DESY-HH", "server_version": "10.2.5",
+           "local_dump": True, "path_to_converted_json_file": str(dump),
+           "config::logging": {"version": 1, "disable_existing_loggers": False}}
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(raw))
+    monkeypatch.setattr(sys, "argv", ["wlcgConverter", str(config)])
+    wlcgConverter.main()
+    return dump
+
+
+def test_main_reads_billing_files_and_saves_the_position(monkeypatch, tmp_path, billing_dir, positions):
+    from conftest import billing_record
+    data = (json.dumps(billing_record()) + "\n").encode()
+    append(billing_dir, DAY1, data, line(2, "Https"))
+    with open(positions, "w") as f:
+        json.dump({DAY1: 0}, f)
+    dump = run_main(monkeypatch, tmp_path, billing_dir, positions)
+    assert len(dump.read_text().splitlines()) == 1
+    assert saved(positions) == {DAY1: len(data + line(2, "Https"))}
+
+
+def test_main_exits_2_on_text_format(monkeypatch, tmp_path, billing_dir, positions, caplog):
+    append(billing_dir, DAY1, b"## door-request-info-message $date$\n")
+    with caplog.at_level(logging.ERROR, logger="wlcgConverter"), pytest.raises(SystemExit) as exit_info:
+        run_main(monkeypatch, tmp_path, billing_dir, positions)
+    assert exit_info.value.code == 2
+    assert "set billing.format.json=true" in caplog.text
+
+
+def test_main_exits_2_on_damaged_positions(monkeypatch, tmp_path, billing_dir, positions, caplog):
+    with open(positions, "w") as f:
+        f.write("{")
+    with caplog.at_level(logging.ERROR, logger="wlcgConverter"), pytest.raises(SystemExit) as exit_info:
+        run_main(monkeypatch, tmp_path, billing_dir, positions)
+    assert exit_info.value.code == 2
+    assert "remove it to start at the end" in caplog.text
+
+
+def test_main_logs_a_read_error_in_one_line(monkeypatch, tmp_path, billing_dir, positions, caplog):
+    def broken(self):
+        raise files.BillingFileError("reading the billing files: [Errno 5] Input/output error")
+
+    with caplog.at_level(logging.ERROR, logger="wlcgConverter"), pytest.raises(SystemExit) as exit_info:
+        run_main(monkeypatch, tmp_path, billing_dir, positions, poll=broken)
+    assert exit_info.value.code == 1
+    assert caplog.messages == ["Stopped: reading the billing files: [Errno 5] Input/output error; "
+                               "no batch was in progress."]
+    assert caplog.records[0].exc_info is None
+
+
+def test_a_read_error_becomes_billing_file_error(billing_dir, positions, monkeypatch):
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY1, line(2))
+
+    def denied(*args, **kwargs):
+        raise PermissionError("denied")
+
+    # files.open shadows the built-in open inside wlcg/files.py only
+    monkeypatch.setattr(files, "open", denied, raising=False)
+    with pytest.raises(files.BillingFileError, match="reading the billing files: denied"):
+        src.poll()
+
+
+def test_a_failed_save_becomes_billing_file_error(billing_dir, positions):
+    src = source(billing_dir, positions)
+    # the folder of the positions disappears
+    os.remove(positions)
+    os.rmdir(os.path.dirname(positions))
+    with pytest.raises(files.BillingFileError, match="saving the read positions"):
+        src.commit()

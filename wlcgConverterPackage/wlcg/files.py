@@ -41,6 +41,10 @@ class BillingFormatError(Exception):
     """The billing files are not dCache's JSON billing lines; a restart cannot fix it."""
 
 
+class BillingFileError(Exception):
+    """Reading a billing file or saving the positions failed (an OSError); a restart may fix it."""
+
+
 def file_date(path):
     """The day in a billing file's name."""
     return datetime.datetime.strptime(os.path.basename(path), "billing-%Y.%m.%d").date()
@@ -61,9 +65,9 @@ class BillingFiles:
     so after a crash the uncommitted lines are read again.
     """
 
-    def __init__(self, billing_dir, protocol, batch_size, positions_file=POSITIONS_FILE, idle_seconds=1.0):
+    def __init__(self, billing_dir, protocol, batch_size, positions_file=None, idle_seconds=1.0):
         self.billing_dir = billing_dir
-        self.positions_file = positions_file
+        self.positions_file = positions_file or POSITIONS_FILE
         self.batch_size = batch_size
         self.idle_seconds = idle_seconds
         # process() skips other protocols anyway; this skips them before json.loads
@@ -73,7 +77,7 @@ class BillingFiles:
             # first start: begin at the current end of every file, nothing old is sent
             committed = {path: self._size(path) or 0 for path in self._find(None)}
             self._save(committed)
-            logger.info("No %s yet: starting at the end of %d billing files.", positions_file, len(committed))
+            logger.info("No %s yet: starting at the end of %d billing files.", self.positions_file, len(committed))
         self.committed = committed
         self.pending = dict(committed)
         # last seen size per file, to tell whether a vanished file still had unread lines
@@ -85,6 +89,21 @@ class BillingFiles:
         Up to batch_size messages from the lines added since the last poll. Waits
         idle_seconds when no file has grown, like Kafka's poll timeout.
         """
+        try:
+            return self._poll()
+        except OSError as e:
+            raise BillingFileError("reading the billing files: %s" % e) from e
+
+    def commit(self):
+        """Save the positions of everything polled so far, without the files no longer needed."""
+        try:
+            self._prune()
+            self._save(self.pending)
+        except OSError as e:
+            raise BillingFileError("saving the read positions: %s" % e) from e
+        self.committed = dict(self.pending)
+
+    def _poll(self):
         self._add_new_files()
         batch = []
         moved = False
@@ -109,12 +128,6 @@ class BillingFiles:
         if not moved:
             time.sleep(self.idle_seconds)
         return batch
-
-    def commit(self):
-        """Save the positions of everything polled so far, without the files no longer needed."""
-        self._prune()
-        self._save(self.pending)
-        self.committed = dict(self.pending)
 
     def close(self):
         """Nothing to release: files are opened only while they are read."""
