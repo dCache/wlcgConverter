@@ -1,0 +1,218 @@
+import json
+import os
+
+import pytest
+
+from wlcg import files
+from wlcg.files import BillingFiles
+
+
+def line(n, protocol="Xrootd"):
+    """One billing line as dCache writes it with billing.format.json=true."""
+    record = {"msgType": "request", "id": n, "moverInfo": {"protocolInfo": {"protocol": protocol}}}
+    return (json.dumps(record) + "\n").encode()
+
+
+def append(billing_dir, path, *lines):
+    full = os.path.join(billing_dir, path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "ab") as f:
+        f.write(b"".join(lines))
+
+
+def ids(batch):
+    return [message.value["id"] for message in batch]
+
+
+@pytest.fixture
+def billing_dir(tmp_path):
+    path = tmp_path / "billing"
+    path.mkdir()
+    return str(path)
+
+
+@pytest.fixture
+def positions(tmp_path):
+    return str(tmp_path / "state" / "billing_positions.json")
+
+
+@pytest.fixture(autouse=True)
+def state_dir(tmp_path):
+    (tmp_path / "state").mkdir()
+
+
+def source(billing_dir, positions, batch_size=500):
+    return BillingFiles(billing_dir, "Xrootd", batch_size, positions_file=positions, idle_seconds=0)
+
+
+def saved(positions):
+    with open(positions) as f:
+        return json.load(f)
+
+
+DAY1 = "2026/11/billing-2026.11.30"
+DAY2 = "2026/12/billing-2026.12.01"
+DAY3 = "2026/12/billing-2026.12.02"
+
+
+def test_first_start_begins_at_the_end_and_saves_it(billing_dir, positions):
+    append(billing_dir, DAY1, line(1), line(2))
+    src = source(billing_dir, positions)
+    assert src.poll() == []
+    assert saved(positions) == {DAY1: len(line(1) + line(2))}
+
+
+def test_first_start_on_an_empty_directory(billing_dir, positions):
+    src = source(billing_dir, positions)
+    assert saved(positions) == {}
+    append(billing_dir, DAY1, line(1))
+    assert ids(src.poll()) == [1]
+
+
+def test_new_lines_are_read_and_other_protocols_skipped(billing_dir, positions):
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY1, line(2), line(3, "Https"), line(4))
+    assert ids(src.poll()) == [2, 4]
+    assert src.poll() == []
+
+
+def test_positions_are_saved_only_by_commit(billing_dir, positions):
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY1, line(2))
+    src.poll()
+    assert saved(positions) == {DAY1: len(line(1))}
+    src.commit()
+    assert saved(positions) == {DAY1: len(line(1) + line(2))}
+
+
+def test_uncommitted_lines_are_read_again_after_a_restart(billing_dir, positions):
+    append(billing_dir, DAY1, line(1))
+    source(billing_dir, positions)
+    append(billing_dir, DAY1, line(2), line(3))
+    assert ids(source(billing_dir, positions).poll()) == [2, 3]     # polled, never committed
+    src = source(billing_dir, positions)
+    assert ids(src.poll()) == [2, 3]
+    src.commit()
+    assert source(billing_dir, positions).poll() == []
+
+
+def test_a_half_written_line_waits_for_its_end(billing_dir, positions):
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    whole = line(2)
+    append(billing_dir, DAY1, whole[:10])
+    assert src.poll() == []
+    append(billing_dir, DAY1, whole[10:])
+    assert ids(src.poll()) == [2]
+
+
+def test_a_half_written_line_does_not_skip_the_pause(billing_dir, positions, monkeypatch):
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY1, line(2)[:10])
+    sleeps = []
+    monkeypatch.setattr(files.time, "sleep", sleeps.append)
+    src.poll()
+    assert sleeps == [0]
+
+
+def test_batches_are_limited(billing_dir, positions):
+    append(billing_dir, DAY1, line(0))
+    src = source(billing_dir, positions, batch_size=2)
+    append(billing_dir, DAY1, line(1), line(2), line(3))
+    assert ids(src.poll()) == [1, 2]
+    src.commit()
+    assert saved(positions)[DAY1] == len(line(0) + line(1) + line(2))
+    assert ids(src.poll()) == [3]
+
+
+def test_reading_in_pieces(billing_dir, positions, monkeypatch):
+    monkeypatch.setattr(files, "READ_SIZE", len(line(1)) + 5)
+    append(billing_dir, DAY1, line(0))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY1, line(1), line(2), line(3))
+    assert ids(src.poll()) == [1, 2, 3]
+
+
+def test_a_line_that_is_not_json_gives_none(billing_dir, positions):
+    append(billing_dir, DAY1, line(0))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY1, b'{"protocol": "Xrootd", broken\n')
+    assert [message.value for message in src.poll()] == [None]
+
+
+def test_next_day_in_a_new_month_folder(billing_dir, positions):
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY1, line(2))
+    append(billing_dir, DAY2, line(3))
+    assert ids(src.poll()) == [2, 3]
+    src.commit()
+    assert saved(positions) == {DAY1: len(line(1) + line(2)), DAY2: len(line(3))}
+
+
+def test_next_day_in_a_new_year(billing_dir, positions):
+    append(billing_dir, "2026/12/billing-2026.12.31", line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, "2027/01/billing-2027.01.01", line(2))
+    assert ids(src.poll()) == [2]
+
+
+def test_a_late_line_in_yesterdays_file(billing_dir, positions):
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY2, line(2))
+    assert ids(src.poll()) == [2]
+    append(billing_dir, DAY1, line(3))
+    assert ids(src.poll()) == [3]
+
+
+def test_an_outage_across_a_month_change(billing_dir, positions):
+    append(billing_dir, DAY1, line(1))
+    source(billing_dir, positions)
+    # the converter is down while three days are written
+    append(billing_dir, DAY1, line(2))
+    append(billing_dir, DAY2, line(3))
+    append(billing_dir, DAY3, line(4))
+    assert ids(source(billing_dir, positions).poll()) == [2, 3, 4]
+
+
+def test_flat_directory(billing_dir, positions):
+    append(billing_dir, "billing-2026.11.30", line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, "billing-2026.11.30", line(2))
+    append(billing_dir, "billing-2026.12.01", line(3))
+    assert ids(src.poll()) == [2, 3]
+
+
+def test_error_files_and_other_names_are_ignored(billing_dir, positions):
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, "2026/12/billing-error-2026.12.01", line(2))
+    append(billing_dir, "2026/12/billing-2026.12.01.gz", line(3))
+    append(billing_dir, "2026/12/poolFlow-2026.12.01", line(4))
+    assert src.poll() == []
+
+
+def test_an_older_file_that_was_never_known_is_ignored(billing_dir, positions):
+    append(billing_dir, DAY2, line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY1, line(2))
+    assert src.poll() == []
+
+
+@pytest.mark.parametrize("content", ["not json", "[1, 2]", '{"x": -1}', '{"x": "1"}'])
+def test_a_damaged_positions_file_stops(billing_dir, positions, content):
+    with open(positions, "w") as f:
+        f.write(content)
+    with pytest.raises(ValueError, match="remove it to start at the end"):
+        source(billing_dir, positions)
+
+
+def test_no_temporary_file_is_left(billing_dir, positions):
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    src.commit()
+    assert os.listdir(os.path.dirname(positions)) == ["billing_positions.json"]
