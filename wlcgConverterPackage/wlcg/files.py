@@ -5,6 +5,7 @@ billing-YYYY.MM.DD and puts them in <billing.text.dir>/YYYY/MM/, or directly in
 <billing.text.dir> with billing.text.flat-dir=true.
 """
 
+import datetime
 import json
 import logging
 import os
@@ -18,6 +19,11 @@ logger = logging.getLogger('wlcgConverter')
 # StateDirectory. Deliberate choice; a setting with this default can be added if a site needs it.
 POSITIONS_FILE = "/var/lib/wlcg_converter/billing_positions.json"
 
+# A fully read file is dropped from the positions once it is this many days older (by name)
+# than the newest file; until then late lines in it are still read (billing.text.flat-dir
+# puts delayed records into older days' files). Deliberate choice; can be raised if needed.
+KEEP_DAYS = 3
+
 # bytes read from one file at a time; a billing record is a few kB
 READ_SIZE = 8 * 1024 * 1024
 
@@ -25,8 +31,19 @@ READ_SIZE = 8 * 1024 * 1024
 FILE_NAME = re.compile(r"billing-\d{4}\.\d{2}\.\d{2}$")
 YEAR, MONTH = re.compile(r"\d{4}$"), re.compile(r"\d{2}$")
 
+TEXT_FORMAT = "%s is in dCache's text format, not JSON: set billing.format.json=true in dCache"
+
 # a billing message as BatchSource.run() expects it: the decoded record as .value
 Line = namedtuple("Line", "value")
+
+
+class BillingFormatError(Exception):
+    """The billing files are not dCache's JSON billing lines; a restart cannot fix it."""
+
+
+def file_date(path):
+    """The day in a billing file's name."""
+    return datetime.datetime.strptime(os.path.basename(path), "billing-%Y.%m.%d").date()
 
 
 def decode_line(line):
@@ -59,6 +76,9 @@ class BillingFiles:
             logger.info("No %s yet: starting at the end of %d billing files.", positions_file, len(committed))
         self.committed = committed
         self.pending = dict(committed)
+        # last seen size per file, to tell whether a vanished file still had unread lines
+        self.sizes = {}
+        self._check_json()
 
     def poll(self):
         """
@@ -70,7 +90,15 @@ class BillingFiles:
         moved = False
         for path in self._ordered(self.pending):
             size = self._size(path)
-            if size is None or size <= self.pending[path]:
+            if size is None:
+                self._forget(path)
+                continue
+            self.sizes[path] = size
+            if size < self.pending[path]:
+                logger.warning("Billing file %s is smaller than its read position (%d < %d bytes): "
+                               "reading it again from the start.", path, size, self.pending[path])
+                self.pending[path] = 0
+            if size == self.pending[path]:
                 continue
             offset = self._read(path, self.pending[path], size, batch)
             # a half-written last line alone does not count, or this would loop without a pause
@@ -83,7 +111,8 @@ class BillingFiles:
         return batch
 
     def commit(self):
-        """Save the positions of everything polled so far."""
+        """Save the positions of everything polled so far, without the files no longer needed."""
+        self._prune()
         self._save(self.pending)
         self.committed = dict(self.pending)
 
@@ -98,15 +127,55 @@ class BillingFiles:
                 data = f.read(min(READ_SIZE, size - offset))
                 end = data.rfind(b'\n')
                 if end < 0:
+                    if len(data) == READ_SIZE:
+                        raise BillingFormatError("%s: no line end in %d bytes from offset %d; not a dCache "
+                                                 "JSON billing file" % (path, READ_SIZE, offset))
                     # the last line is still being written: read it at the next poll
                     break
                 for line in data[:end + 1].splitlines(keepends=True):
+                    if line.startswith(b'## '):
+                        raise BillingFormatError(TEXT_FORMAT % path)
                     offset += len(line)
                     if self.marker in line:
                         batch.append(Line(decode_line(line)))
                         if len(batch) >= self.batch_size:
                             break
         return offset
+
+    def _forget(self, path):
+        """A file in the positions is gone (removed or compressed by the site)."""
+        unread = self.sizes.get(path, 0) - self.pending[path]
+        if unread > 0:
+            logger.warning("Billing file %s is gone with %d unread bytes: those records are not sent.",
+                           path, unread)
+        else:
+            logger.info("Billing file %s is gone.", path)
+        del self.pending[path]
+        self.sizes.pop(path, None)
+
+    def _prune(self):
+        """Drop fully read files that are KEEP_DAYS older than the newest file."""
+        if not self.pending:
+            return
+        newest = max(file_date(path) for path in self.pending)
+        for path in list(self.pending):
+            done = self.sizes.get(path) == self.pending[path]
+            if done and (newest - file_date(path)).days >= KEEP_DAYS:
+                del self.pending[path]
+                self.sizes.pop(path, None)
+
+    def _check_json(self):
+        """Stop at once if the newest file is in dCache's text format, which starts with '## ' lines."""
+        if not self.pending:
+            return
+        path = self._ordered(self.pending)[-1]
+        try:
+            with open(os.path.join(self.billing_dir, path), 'rb') as f:
+                start = f.read(3)
+        except FileNotFoundError:
+            return
+        if start == b'## ':
+            raise BillingFormatError(TEXT_FORMAT % path)
 
     def _add_new_files(self):
         """Files newer (by name) than every known one are new days: read them from the start."""

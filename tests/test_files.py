@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 
 import pytest
@@ -216,3 +217,82 @@ def test_no_temporary_file_is_left(billing_dir, positions):
     src = source(billing_dir, positions)
     src.commit()
     assert os.listdir(os.path.dirname(positions)) == ["billing_positions.json"]
+
+
+def test_a_file_that_got_smaller_is_read_again(billing_dir, positions, caplog):
+    append(billing_dir, DAY1, line(1), line(2))
+    src = source(billing_dir, positions)
+    with open(os.path.join(billing_dir, DAY1), "wb") as f:
+        f.write(line(3))
+    assert ids(src.poll()) == [3]
+    assert "smaller than its read position" in caplog.text
+
+
+def test_a_vanished_file_with_unread_lines_is_reported(billing_dir, positions, caplog):
+    append(billing_dir, DAY1, line(0))
+    src = source(billing_dir, positions, batch_size=1)
+    append(billing_dir, DAY1, line(1), line(2))
+    assert ids(src.poll()) == [1]
+    os.remove(os.path.join(billing_dir, DAY1))
+    assert src.poll() == []
+    assert "gone with %d unread bytes" % len(line(2)) in caplog.text
+    src.commit()
+    assert saved(positions) == {}
+
+
+def test_a_vanished_file_that_was_read_completely(billing_dir, positions, caplog):
+    caplog.set_level(logging.INFO, logger="wlcgConverter")
+    append(billing_dir, DAY1, line(1))
+    append(billing_dir, DAY2, line(2))
+    src = source(billing_dir, positions)
+    src.poll()
+    os.remove(os.path.join(billing_dir, DAY1))
+    src.poll()
+    assert "Billing file %s is gone." % DAY1 in caplog.text
+    assert "unread" not in caplog.text
+
+
+def test_text_format_stops_at_the_first_start(billing_dir, positions):
+    append(billing_dir, DAY1, b"## door-request-info-message $date$ ...\n", b"30.11 12:00:00 [door:...]\n")
+    with pytest.raises(files.BillingFormatError, match="billing.format.json=true"):
+        source(billing_dir, positions)
+
+
+def test_text_format_in_a_new_file_stops(billing_dir, positions):
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY2, b"## mover-info-message $date$ ...\n")
+    with pytest.raises(files.BillingFormatError, match="text format"):
+        src.poll()
+
+
+def test_a_huge_line_without_end_stops(billing_dir, positions, monkeypatch):
+    monkeypatch.setattr(files, "READ_SIZE", 20)
+    append(billing_dir, DAY1, line(1))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY1, b"x" * 30)
+    with pytest.raises(files.BillingFormatError, match="no line end in 20 bytes"):
+        src.poll()
+
+
+def test_fully_read_files_are_dropped_after_keep_days(billing_dir, positions):
+    append(billing_dir, "2026/11/billing-2026.11.27", line(1))
+    append(billing_dir, "2026/11/billing-2026.11.28", line(2))
+    append(billing_dir, DAY1, line(3))
+    src = source(billing_dir, positions)
+    append(billing_dir, DAY2, line(4))
+    src.poll()
+    src.commit()
+    # 2026.12.01 is the newest: 11.28 is 3 days older and dropped, 11.30 is kept
+    assert sorted(saved(positions)) == ["2026/11/billing-2026.11.30", DAY2]
+
+
+def test_a_file_with_unread_lines_is_kept_however_old(billing_dir, positions):
+    append(billing_dir, "2026/11/billing-2026.11.20", line(0))
+    src = source(billing_dir, positions, batch_size=1)
+    append(billing_dir, "2026/11/billing-2026.11.20", line(1), line(2))
+    append(billing_dir, DAY2, line(3))
+    assert ids(src.poll()) == [1]
+    src.commit()
+    assert "2026/11/billing-2026.11.20" in saved(positions)
+    assert ids(src.poll()) == [2]
