@@ -33,6 +33,12 @@
 - The Kafka value deserializer implements `kafka.serializer.Deserializer`, so kafka-python no longer logs a `DeprecationWarning` at startup.
 - The debug log no longer contains the raw billing record, which holds the user's DN and email.
 
+### Billing files
+
+- New setting `input`: `kafka` (the default) or `file`. With `input: file` the converter reads dCache's JSON billing files (`billing.format.json=true`) from the new setting `billing_dir` instead of Kafka, in both of dCache's layouts (`YYYY/MM/` folders or flat). `billing-error-*` files are not read.
+- The read position per file is kept in `/var/lib/wlcg_converter/billing_positions.json`, saved atomically and only after the broker confirmed a batch. The first start begins at the end of the existing files; after a stop or an outage the converter continues where it was.
+- A file that got smaller is read again from the start; a file that vanished with unread lines is logged as a warning. Text-format billing files or a damaged read positions file stop the converter with exit code 2, read errors with exit code 1.
+
 ### Installation
 
 - Python 3.10 or newer is required. `requirements.txt` pins stomp.py 9.0.0, PyYAML 6.0.3, python-dateutil 3.0.0 and kafka-python 3.0.11.

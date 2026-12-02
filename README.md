@@ -1,11 +1,11 @@
 # WlcgConverter setup guide
 #### Version: 2.0 (2026-10-26) 
 **Important Note:** dCache v9.2 is a minimum requirement for the successful operation of the wlcgConverter. <br>
-Additionally a running Apache Kafka installation is required. More information on configuring dCache for the use with Kafka can be found [here](https://www.dcache.org/documentation/Book-9.2/kafkaproducer.shtml).
+The billing records are read either from Apache Kafka or from dCache's JSON billing files. More information on configuring dCache for the use with Kafka can be found [here](https://www.dcache.org/documentation/Book-9.2/kafkaproducer.shtml); for the billing files see [Reading billing files instead of Kafka](#reading-billing-files-instead-of-kafka).
 <br>
 
-The "wlcgConverter" reads dCache billing records from Kafka and converts each xroot transfer into one record of the WLCG transfer-monitoring format. The fields of that record and how each is derived are described in [docs/RECORD.md](docs/RECORD.md).  
-It is run as a systemd service on any linux machine, that has a network connection to Kafka brokers providing the billing records.<br>
+The "wlcgConverter" reads dCache billing records from Kafka, or from dCache's JSON billing files, and converts each xroot transfer into one record of the WLCG transfer-monitoring format. The fields of that record and how each is derived are described in [docs/RECORD.md](docs/RECORD.md).  
+It is run as a systemd service on any linux machine that has a network connection to the Kafka brokers providing the billing records, or, with billing files, on the host where dCache writes them.<br>
 The tool also offers further functionalities, such as:
 - sending the converted records to CERN's message broker over TLS, after verifying the broker's certificate
 - ip filtering of configurable subnets, that are to be excluded from transmission
@@ -55,6 +55,31 @@ fields may make others obligatory.
 - Version 2.0 adds obligatory settings: `server_site` (the WLCG site name of this storage) and `server_version` (the dCache release). With `send_data: True`, `amq_port_tls` and `amq_ca_certs` are obligatory as well; records are only sent over TLS.
 - The converter checks the configuration at startup and exits with code 2, naming the setting, if one is missing or invalid.
 
+## Reading billing files instead of Kafka
+With `input: file` the converter reads the daily billing files that dCache's billing service writes, instead of a Kafka topic. The records and everything sent are the same.
+
+**dCache:** the billing service must write JSON: `billing.format.json=true` (and `billing.enable.text=true`, the default). That property exists since dCache 10.0. It writes one record per line to `<billing.text.dir>/YYYY/MM/billing-YYYY.MM.DD`, or to `<billing.text.dir>/billing-YYYY.MM.DD` with `billing.text.flat-dir=true`; both layouts are read. `billing-error-*` files hold copies of the failed records and are not read. dCache's text format is not readable: the converter stops with exit code 2 and says so.
+
+**Configuration:** `input: file` and `billing_dir` (dCache's `billing.text.dir`, e.g. `/var/lib/dcache/billing`). `kafka_broker_incoming` and `topic` are not needed then. Use one input, never both at once: every record would be sent twice.
+
+**Permissions:** the user `wlcgconverter` needs read access to `billing_dir`, including the month folders dCache creates later. One way is an ACL with a default entry, run as root:
+```
+setfacl -R -m u:wlcgconverter:rX /var/lib/dcache/billing
+find /var/lib/dcache/billing -type d -exec setfacl -d -m u:wlcgconverter:rX {} +
+sudo -u wlcgconverter ls /var/lib/dcache/billing
+```
+The converter only reads there; it never writes, moves or deletes billing files.
+
+**Read positions:** the converter keeps, per file, how far it has read in `/var/lib/wlcg_converter/billing_positions.json` and saves it only after the broker confirmed a batch. At the first start it begins at the current end of the files, so nothing old is sent. After a stop or an outage it continues where it was, so records written in the meantime are sent afterwards; a batch can arrive twice, but no record is lost. Records are lost only if a file is deleted or compressed before it was read; the converter logs a warning then. Keep the billing files uncompressed for at least a few days.
+
+Two deliberate choices, which can be changed if a site needs it:
+- the read positions file has a fixed path, the systemd unit's state directory, and no setting;
+- a fully read file is no longer watched once it is 3 days older (by name) than the newest file; late lines in it after that are not read.
+
+**Switching from Kafka:** stop the service, set `input: file` and `billing_dir`, start it again. It begins at the end of the files, so records written while it was stopped are not sent.
+
+**Docker and Kubernetes:** mount `billing_dir` read-only into the container, and keep `/var/lib/wlcg_converter` on a persistent volume. The `emptyDir` in `k8s/deployment.yaml` is lost when the pod is replaced; the converter then starts again at the end of the files.
+
 
 
 ## Where to locate the provided files
@@ -92,7 +117,7 @@ systemctl status wlcgConverter.service
 The latter command simply outputs the status of the service. If the shown status is "active (running)", everything is working 
 as expected. 
 
-If the broker does not confirm a batch of records, the converter logs the reason and stops with exit code 1 without marking the batch as processed in Kafka. systemd starts it again after 30 seconds, and it sends that batch again. A record can therefore arrive twice, but it is not lost. `systemctl stop` lets the converter finish the batch in progress (write, send, commit) before it exits; a second stop signal ends it at once. When running the Docker image without systemd or Kubernetes, start the container with a restart policy, e.g. `docker run --restart unless-stopped …`, so it is started again after such a stop.
+If the broker does not confirm a batch of records, the converter logs the reason and stops with exit code 1 without marking the batch as processed in Kafka or in the read positions. systemd starts it again after 30 seconds, and it sends that batch again. A record can therefore arrive twice, but it is not lost. `systemctl stop` lets the converter finish the batch in progress (write, send, commit) before it exits; a second stop signal ends it at once. When running the Docker image without systemd or Kubernetes, start the container with a restart policy, e.g. `docker run --restart unless-stopped …`, so it is started again after such a stop.
 ## Troubleshooting
 Troubleshooting the service is best done with the information provided by the following command:
 ```

@@ -32,13 +32,17 @@ send_data: False                       #(optional) default: False<-----MUST be s
 #config::path to local dump file :
 path_to_converted_json_file :           # only obligatory if  "local_dump" is set to True. E.g.: "/path/to/wlcg_converted.json"
 
+#config::input :
+input: "kafka"                    #(optional) default: kafka. 'kafka' reads the billing topic below; 'file' reads dCache's JSON billing files (billing.format.json=true) from <billing_dir>. Use one, never both: every record would be sent twice
+billing_dir:                      #(obligatory if input is file) dCache's billing.text.dir, readable by the service user. E.g.: "/var/lib/dcache/billing". The read positions are kept in /var/lib/wlcg_converter/billing_positions.json
+
 #config::kafka:
-kafka_broker_incoming:            #(obligatory)<------your local kafka broker addresses as a list. E.g: ['it-kafka-broker42.site.com:1234', 'it-kafka-broker007.site.com:5678'] (obligatory)
+kafka_broker_incoming:            #(obligatory if input is kafka)<------your local kafka broker addresses as a list. E.g: ['it-kafka-broker42.site.com:1234', 'it-kafka-broker007.site.com:5678']
 
 
 #config::log_archiver :
 instance :                                  # (obligatory) <-----name of the instance used for your kafka stream. E.g.: 'cms'  (obligatory)
-topic :                                        # (obligatory)<------name of the kafka topic used by your kafka brokers. E.g.: 'billing-cms' (obligatory)
+topic :                                        # (obligatory if input is kafka)<------name of the kafka topic used by your kafka brokers. E.g.: 'billing-cms'
 
 #config::schema : ---------------------settings for the v2 WLCG transfer record (see docs/RECORD.md)----------------------------------------
 server_technology: "dcache"                    #(optional) default: dcache
