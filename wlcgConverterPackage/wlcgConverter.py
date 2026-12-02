@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""
+wlcgConverter reads dCache billing records from Kafka or from dCache's JSON billing
+files, converts each xroot transfer into
+one WLCG transfer-monitoring record (docs/RECORD.md) and sends the records to the AMQ
+broker over verified TLS.
+
+Version 2.0. Author: anastasiia.chub@desy.de
+Original author (version 1): sandro.grizzo@desy.de
+"""
+
+import argparse
+import json
+import logging
+import logging.config
+import signal
+import sys
+import threading
+import uuid
+
+import stomp
+import yaml
+from kafka import KafkaConsumer
+from kafka.errors import KafkaError
+from kafka.serializer import Deserializer
+
+from wlcg.config import Config, ConfigError
+from wlcg.files import BillingFileError, BillingFiles, BillingFormatError
+from wlcg.net import match_networks, parse_ip
+from wlcg.schema import build_record
+from wlcg.scitags import load_registry
+
+logger = logging.getLogger('wlcgConverter')
+
+# billing messages read and confirmed together; one broker round trip per batch
+BATCH_SIZE = 500
+RECEIPT_TIMEOUT_SECONDS = 60
+# STOMP heart-beats in ms, both ways, if the broker agrees: a connection dropped without a
+# close (e.g. by a firewall) is noticed within 1.5 times that, not only at the next batch
+HEARTBEAT_MS = 10000
+
+
+class DeliveryError(Exception):
+    """The AMQ broker did not confirm a batch of records."""
+
+
+def decode_message(value):
+    """Kafka value deserializer: the billing JSON, or None if the message is not JSON."""
+    try:
+        return json.loads(value.decode('utf-8'))
+    except (AttributeError, UnicodeDecodeError, ValueError):
+        # raising here would kill the consumer loop, and a restart would hit the same offset
+        return None
+
+
+class BillingDeserializer(Deserializer):
+    """decode_message() in the form kafka-python expects for value_deserializer."""
+
+    def deserialize(self, topic, headers, data):
+        return decode_message(data)
+
+
+def is_wanted(record, protocol):
+    """A door request record of the configured protocol; null levels count as absent."""
+    mover = record.get("moverInfo") or {}
+    protocol_info = mover.get("protocolInfo") if isinstance(mover, dict) else None
+    protocol_info = protocol_info if isinstance(protocol_info, dict) else {}
+    return record.get("msgType") == "request" and protocol_info.get("protocol") == protocol
+
+
+class WlcgConverter:
+    """
+    Turns billing messages into WLCG records and hands them to the outputs.
+
+    process() converts one message, appends the record to the local file and queues it
+    with the sender; deliver() makes the sender send the queued records of the batch and
+    wait for the broker's confirmation. sender is an AmqSender, or None without send_data.
+    """
+
+    def __init__(self, conf, sender=None, registry=None):
+        self.conf = conf
+        self.sender = sender
+        self.registry = registry
+
+    def process(self, message):
+        """Convert one billing message and pass the record to the outputs; other messages are skipped."""
+        billing = message.value
+        if not isinstance(billing, dict):
+            # not JSON at all (decode_message gave None), or JSON that is not an object
+            logger.warning("Skipped a billing message that is not a JSON object.")
+            return
+        # failed transfers are converted too, with their native status code and message
+        if not is_wanted(billing, self.conf["protocol"]):
+            return
+
+        try:
+            record = build_record(billing, self.conf, self.registry)
+        except Exception:
+            # one malformed record must not stop the converter; output errors below still do.
+            # Log only non-personal context: the billing record holds the user's DN and email.
+            logger.exception("Skipped a billing record that could not be converted "
+                             "(pnfsid=%s, date=%s, cell=%s)", billing.get("pnfsid"),
+                             billing.get("date"), billing.get("cellName"))
+            return
+
+        if self.conf["local_dump"]:
+            with open(self.conf["path_to_converted_json_file"], 'a') as dump_file:
+                json.dump(record, dump_file)
+                dump_file.write('\n')
+
+        if self.conf["send_data"] and self._passes_ip_filter(billing):
+            body = json.dumps(record)
+            self.sender.send(destination=self.conf["amq_topic"], body=body, content_type='application/json')
+            logger.debug("Queued for the AMQ broker: %s", body)
+
+    def deliver(self):
+        """Send the records of the current batch and wait until the broker confirms them."""
+        if self.conf["send_data"]:
+            self.sender.confirm()
+
+    def _passes_ip_filter(self, billing):
+        """
+        False when ip_filter_is_active and the client is in a filter subnet (IPv4-mapped
+        addresses count as IPv4), or its address cannot be read: then it cannot be shown
+        to be outside them.
+        """
+        if not self.conf["ip_filter_is_active"]:
+            return True
+        protocol_info = (billing.get("moverInfo") or {}).get("protocolInfo") or {}
+        client = parse_ip(protocol_info.get("host"))
+        return client is not None and match_networks(client, self.conf.ip_filter_networks) is None
+
+
+class AmqSender(stomp.ConnectionListener):
+    """
+    Collects the records of one Kafka batch and sends them in confirm(). The last record
+    asks the broker for a receipt; the broker handles the frames of a connection in order,
+    so that receipt confirms the whole batch. A send into a dropped connection can look
+    successful, so only the receipt counts as delivered.
+    """
+
+    def __init__(self, connection, timeout=RECEIPT_TIMEOUT_SECONDS):
+        self.connection = connection
+        self.timeout = timeout
+        self.pending = []
+        self._receipt = None
+        self._problem = None
+        self._answered = threading.Event()
+        connection.set_listener("wlcgConverter-receipts", self)
+
+    def send(self, destination, body, content_type):
+        """Queue a record; confirm() sends it."""
+        self.pending.append((destination, body, content_type))
+
+    def confirm(self):
+        """Send the pending records; raise DeliveryError unless the broker confirms them."""
+        if not self.pending:
+            return
+        frames, self.pending = self.pending, []
+        self._receipt = "wlcgConverter-%s" % uuid.uuid4().hex
+        self._problem = None
+        self._answered.clear()
+        try:
+            if not self.connection.is_connected():
+                raise DeliveryError("not connected to the broker")
+            for i, (destination, body, content_type) in enumerate(frames):
+                headers = {"receipt": self._receipt} if i == len(frames) - 1 else {}
+                self.connection.send(destination=destination, body=body, content_type=content_type, headers=headers)
+        except DeliveryError:
+            raise
+        except Exception as e:
+            raise DeliveryError("sending failed: %s" % e)
+        if not self._answered.wait(self.timeout):
+            raise DeliveryError("the broker did not confirm %d records within %d s" % (len(frames), self.timeout))
+        if self._problem:
+            raise DeliveryError(self._problem)
+        logger.debug("The broker confirmed %d records.", len(frames))
+
+    def on_receipt(self, frame):
+        """stomp.py callback: the broker confirmed a frame."""
+        if frame.headers.get("receipt-id") == self._receipt:
+            self._answered.set()
+
+    def on_error(self, frame):
+        """stomp.py callback: the broker answered with an ERROR frame."""
+        if not self._answered.is_set():
+            self._problem = "the broker answered with an error: %s" % frame.headers.get("message", "")
+            self._answered.set()
+
+    def on_disconnected(self):
+        """stomp.py callback: the connection to the broker is gone."""
+        if not self._answered.is_set():
+            self._problem = "the connection to the broker was lost"
+            self._answered.set()
+
+    def on_heartbeat_timeout(self):
+        """stomp.py callback: no heart-beat from the broker in time; stomp.py has closed the connection."""
+        if not self._answered.is_set():
+            self._problem = "the broker sent no heart-beat in time"
+            self._answered.set()
+
+
+def connect_to_broker(conf):
+    """
+    Open the STOMP connection to the AMQ broker: always TLS to amq_port_tls, with the
+    broker's certificate and host name verified against amq_ca_certs. Logs in with the
+    host certificate if path_to_cert and path_to_key are set, else with username and
+    password. Config has checked these settings at startup.
+    """
+    broker = [(conf["amq_host"], int(conf["amq_port_tls"]))]
+    connection = stomp.Connection12(broker, heartbeats=(HEARTBEAT_MS, HEARTBEAT_MS))
+
+    # ssl_version is left to stomp.py: its default (PROTOCOL_TLS_CLIENT) checks the host name,
+    # while an explicit PROTOCOL_TLSv1_2 context does not. Without ca_certs, stomp.py skips
+    # the certificate and host name checks.
+    if "path_to_cert" in conf and "path_to_key" in conf:
+        connection.set_ssl(for_hosts=broker, key_file=conf["path_to_key"], cert_file=conf["path_to_cert"],
+                           ca_certs=conf["amq_ca_certs"])
+        connection.connect(wait=True)
+        logger.info("Connected to the AMQ broker %s:%s with the host certificate.", *broker[0])
+    elif "username" in conf and "password" in conf:
+        # the password, like the records, is only sent over TLS
+        connection.set_ssl(for_hosts=broker, ca_certs=conf["amq_ca_certs"])
+        connection.connect(conf["username"], conf["password"], wait=True)
+        logger.info("Connected to the AMQ broker %s:%s with username and password.", *broker[0])
+    else:
+        raise ConfigError("no broker login configured: set path_to_cert and path_to_key, or username and password")
+    return connection
+
+
+class BatchSource:
+    """
+    Where billing messages come from. Subclasses give poll() (a list of messages, each with
+    the decoded billing record as .value), commit() and close(); run() is the same for all.
+    """
+
+    # set by main()'s signal handler; run() checks it between batches
+    stopping = False
+    # messages read since the last commit; main() reports them when the loop stops on an error
+    uncommitted = 0
+
+    def run(self, converter):
+        """
+        Process messages batch by batch. A batch is committed only after its records are
+        written and confirmed by the broker. Any error ends the loop before the commit, so
+        after a restart the batch is read and sent again: a batch can arrive twice, but no
+        record is lost. Returns once stopping is set, after the batch in progress has been
+        written, confirmed and committed.
+        """
+        while not self.stopping:
+            batch = self.poll()
+            if not batch:
+                continue
+            self.uncommitted = len(batch)
+            for message in batch:
+                converter.process(message)
+            converter.deliver()
+            self.commit()
+            self.uncommitted = 0
+        logger.info("Stopped after the last batch was committed.")
+
+
+class BillingConsumer(BatchSource):
+    """Reads the billing topic from Kafka in batches and commits a batch only after it is delivered."""
+
+    def __init__(self, servers, topic, group_id, offset_reset='latest'):
+        logger.info("Trying to connect to Kafka...")
+        # A failure here is raised to main(), which stops with a clear message instead of
+        # running without a consumer. Offsets are committed by run(), not automatically.
+        self.consumer = KafkaConsumer(topic,
+                                      auto_offset_reset=offset_reset,
+                                      group_id=group_id,
+                                      bootstrap_servers=servers,
+                                      enable_auto_commit=False,
+                                      value_deserializer=BillingDeserializer())
+        logger.info("Connection to Kafka established.")
+
+    def poll(self):
+        """Up to BATCH_SIZE messages of all partitions; waits at most 1 s for the first."""
+        batch = self.consumer.poll(timeout_ms=1000, max_records=BATCH_SIZE)
+        return [message for messages in batch.values() for message in messages]
+
+    def commit(self):
+        """Commit the offsets of everything polled so far."""
+        self.consumer.commit()
+
+    def close(self):
+        """Leave the consumer group; nothing is committed here."""
+        self.consumer.close()
+
+
+class BillingFileSource(BillingFiles, BatchSource):
+    """Reads dCache's JSON billing files; a batch's read positions are saved only after it is delivered."""
+
+
+def open_source(conf):
+    """The billing source chosen by 'input'. Exits 1 if it cannot be opened, 2 if a restart cannot help."""
+    if conf["input"] == "file":
+        try:
+            return BillingFileSource(conf["billing_dir"], conf["protocol"], BATCH_SIZE)
+        except (BillingFormatError, ValueError) as e:
+            # text-format billing files or damaged read positions: a restart would fail the same way
+            logger.error("Cannot read the billing files: %s", e)
+            sys.exit(2)
+        except OSError as e:
+            logger.error("Cannot read the billing files in %s: %s", conf["billing_dir"], e)
+            sys.exit(1)
+    try:
+        return BillingConsumer(servers=conf["kafka_broker_incoming"],
+                               topic=conf["topic"],
+                               group_id="wlcgConverter-{}-consumer".format(conf["instance"]))
+    except Exception as e:
+        # exit 1, not 2: Kafka may be back at the next start
+        logger.error("Could not connect to Kafka at %s: %s", conf["kafka_broker_incoming"], e)
+        sys.exit(1)
+
+
+def resend_note(source):
+    """What happens to the messages read since the last commit, for the final log line."""
+    if source.uncommitted:
+        return "the %d messages read since the last commit are read again at the next start" % source.uncommitted
+    return "no batch was in progress"
+
+
+def main():
+    """
+    Start the converter. Exit codes: 2 for an invalid configuration or billing files that are
+    not JSON (a restart cannot fix it), 1 when Kafka or the billing files cannot be read or a
+    batch could not be delivered (a restart reads the batch again), 0 after SIGTERM
+    (systemctl stop) or Ctrl-C.
+    """
+    parser = argparse.ArgumentParser(
+        description='Read dCache billing records from Kafka or billing files and send one WLCG transfer-monitoring '
+                    'record per xroot transfer to the AMQ broker.'
+    )
+    parser.add_argument(dest='path_to_config', help='path to wlcgConverter_config.yaml', type=str)
+    args = parser.parse_args()
+
+    with open(args.path_to_config, 'r') as config_file:
+        try:
+            raw_config = yaml.safe_load(config_file) or {}
+        except yaml.YAMLError as e:
+            logger.error("Could not read %s: %s", args.path_to_config, e)
+            sys.exit(1)
+
+    logging.config.dictConfig(raw_config.get("config::logging"))
+
+    # empty values are dropped, missing or invalid settings stop the converter
+    try:
+        conf = Config(raw_config)
+    except ConfigError as e:
+        logger.error("Invalid configuration in %s: %s", args.path_to_config, e)
+        sys.exit(2)
+
+    if conf["verbose"]:
+        logger.setLevel('DEBUG')
+
+    # SciTag names for the activity field; loaded once, never per record
+    registry = load_registry(conf.scitags_url, conf.scitags_cache_file)
+
+    source = open_source(conf)
+
+    connection = None
+    sender = None
+    if conf["send_data"]:
+        connection = connect_to_broker(conf)
+        sender = AmqSender(connection)
+
+    converter = WlcgConverter(conf, sender=sender, registry=registry)
+
+    # SIGTERM and Ctrl-C only ask run() to stop, so the batch in progress is finished:
+    # no line of the local dump is cut and no batch is sent twice. A second signal stops at once.
+    def stop_after_batch(signum, frame):
+        if source.stopping:
+            raise KeyboardInterrupt()
+        source.stopping = True
+        logger.info("Received %s: stopping after the current batch.", signal.Signals(signum).name)
+
+    signal.signal(signal.SIGTERM, stop_after_batch)
+    signal.signal(signal.SIGINT, stop_after_batch)
+
+    # runs until a stop signal, or until a batch cannot be delivered or read
+    exit_code = 0
+    try:
+        source.run(converter)
+        source.close()
+    except KeyboardInterrupt:
+        logger.info("Stopped at once by a second stop signal; %s.", resend_note(source))
+    except DeliveryError as e:
+        logger.error("Stopped: %s; %s.", e, resend_note(source))
+        exit_code = 1
+    except KafkaError as e:
+        # an outage, not a bug: one line, since systemd retries every 30 s while it lasts
+        logger.error("Stopped: Kafka error: %s; %s.", e, resend_note(source))
+        exit_code = 1
+    except BillingFileError as e:
+        logger.error("Stopped: %s; %s.", e, resend_note(source))
+        exit_code = 1
+    except BillingFormatError as e:
+        # systemd does not restart on exit code 2 (RestartPreventExitStatus)
+        logger.error("Stopped: %s; %s.", e, resend_note(source))
+        exit_code = 2
+    except Exception:
+        logger.exception("Stopped by an unexpected error; %s.", resend_note(source))
+        exit_code = 1
+    finally:
+        # disconnecting a lost connection would wait for a receipt that never comes
+        if connection is not None and connection.is_connected():
+            connection.disconnect()
+            logger.info("Disconnected from the AMQ broker.")
+    if exit_code:
+        sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()
