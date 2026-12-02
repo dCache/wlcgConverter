@@ -72,6 +72,8 @@ The converter only reads there; it never writes, moves or deletes billing files.
 
 **Read positions:** the converter keeps, per file, how far it has read in `/var/lib/wlcg_converter/billing_positions.json` and saves it only after the broker confirmed a batch. At the first start it begins at the current end of the files, so nothing old is sent. After a stop or an outage it continues where it was, so records written in the meantime are sent afterwards; a batch can arrive twice, but no record is lost. Records are lost only if a file is deleted or compressed before it was read; the converter logs a warning then. Keep the billing files uncompressed for at least a few days.
 
+After a long stop, everything written since then is read and sent to CERN in one go; the converter logs a warning with the number of days at startup. To skip that and start at the end of the files instead, delete `/var/lib/wlcg_converter/billing_positions.json` before starting it.
+
 Two deliberate choices, which can be changed if a site needs it:
 - the read positions file has a fixed path, the systemd unit's state directory, and no setting;
 - a fully read file is no longer watched once it is 3 days older (by name) than the newest file; late lines in it after that are not read.

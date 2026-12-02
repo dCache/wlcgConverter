@@ -36,7 +36,7 @@
 ### Billing files
 
 - New setting `input`: `kafka` (the default) or `file`. With `input: file` the converter reads dCache's JSON billing files (`billing.format.json=true`) from the new setting `billing_dir` instead of Kafka, in both of dCache's layouts (`YYYY/MM/` folders or flat). `billing-error-*` files are not read.
-- The read position per file is kept in `/var/lib/wlcg_converter/billing_positions.json`, saved atomically and only after the broker confirmed a batch. The first start begins at the end of the existing files; after a stop or an outage the converter continues where it was.
+- The read position per file is kept in `/var/lib/wlcg_converter/billing_positions.json`, saved atomically and only after the broker confirmed a batch. The first start begins at the end of the existing files and warns if there are none; after a stop or an outage the converter continues where it was, with a warning naming the number of days when it is more than one day behind.
 - A file that got smaller is read again from the start; a file that vanished with unread lines is logged as a warning. Text-format billing files or a damaged read positions file stop the converter with exit code 2, read errors with exit code 1.
 
 ### Installation
