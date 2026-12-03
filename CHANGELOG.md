@@ -16,7 +16,7 @@
 
 ### Sending to CERN
 
-- Records are only sent over TLS, to `amq_port_tls`; `amq_port` is no longer used. This also applies to username/password logins, which v1 sent unencrypted.
+- Records are only sent over TLS, to `amq_port_tls`; `amq_port` is no longer used. This also applies to username/password logins, which v1 sent unencrypted. `amq_port_tls` must be a port number (1-65535); this is checked at startup.
 - The broker's certificate and host name are verified against the CA certificates in the new obligatory setting `amq_ca_certs`. v1 did not verify the broker.
 - The IP filter now works: a client in the configured IPv4 or IPv6 subnet is not sent. In v1 the condition was always true, so every record was sent.
 - The IP filter subnets are checked at startup: an invalid or half-set subnet stops the converter with exit code 2. One family is enough; v1 stopped with a `KeyError` when only one was set. IPv4-mapped client addresses are matched as IPv4, and while the filter is on, a record whose client address cannot be read is not sent.
