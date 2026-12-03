@@ -107,3 +107,14 @@ def restore_signal_handlers():
     yield
     for s, handler in saved.items():
         signal.signal(s, handler)
+
+
+@pytest.fixture(autouse=True)
+def restore_umask():
+    """main() sets a process-wide umask of 0077; give pytest its own back afterwards."""
+    import os
+
+    saved = os.umask(0o022)
+    os.umask(saved)
+    yield
+    os.umask(saved)

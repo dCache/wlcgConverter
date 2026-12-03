@@ -153,6 +153,16 @@ def test_main_exits_2_on_bad_config(tmp_path, monkeypatch, caplog):
     assert "server_site" in caplog.text
 
 
+def test_main_makes_new_files_private(tmp_path, monkeypatch):
+    masks = []
+    # recorded, not set: the umask is process-wide and would change pytest's own files
+    monkeypatch.setattr(wlcgConverter.os, "umask", masks.append)
+    monkeypatch.setattr(sys, "argv", ["wlcgConverter", str(tmp_path / "missing.yaml")])
+    with pytest.raises(OSError):
+        wlcgConverter.main()
+    assert masks == [0o077]
+
+
 # --- input: file ---------------------------------------------------------------------------------
 
 @pytest.fixture

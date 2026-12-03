@@ -13,6 +13,7 @@ import argparse
 import json
 import logging
 import logging.config
+import os
 import signal
 import sys
 import threading
@@ -329,6 +330,9 @@ def main():
     batch could not be delivered (a restart reads the batch again), 0 after SIGTERM
     (systemctl stop) or Ctrl-C.
     """
+    # files the converter creates (log, dump, read positions, SciTag cache) are for its user only,
+    # also where no systemd UMask=0077 applies, e.g. on a Docker volume
+    os.umask(0o077)
     parser = argparse.ArgumentParser(
         description='Read dCache billing records from Kafka or billing files and send one WLCG transfer-monitoring '
                     'record per xroot transfer to the AMQ broker.'
