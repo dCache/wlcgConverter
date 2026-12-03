@@ -6,6 +6,7 @@ The billing records are read either from Apache Kafka or from dCache's JSON bill
 
 The "wlcgConverter" reads dCache billing records from Kafka, or from dCache's JSON billing files, and converts each xroot transfer into one record of the WLCG transfer-monitoring format. The fields of that record and how each is derived are described in [docs/RECORD.md](docs/RECORD.md).  
 It is run as a systemd service on any linux machine that has a network connection to the Kafka brokers providing the billing records, or, with billing files, on the host where dCache writes them.<br>
+The converter connects to Kafka without TLS or a login. The billing records carry user DNs, so run it only where the connection to Kafka stays inside the site's trusted network.<br>
 The tool also offers further functionalities, such as:
 - sending the converted records to CERN's message broker over TLS, after verifying the broker's certificate
 - ip filtering of configurable subnets, that are to be excluded from transmission
