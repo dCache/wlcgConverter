@@ -78,6 +78,13 @@ def test_parse_registry_rejects_unexpected_documents(data):
 
 class FakeResponse(io.BytesIO):
 
+    def __init__(self, body, final_url):
+        super().__init__(body)
+        self.final_url = final_url
+
+    def geturl(self):
+        return self.final_url
+
     def __enter__(self):
         return self
 
@@ -90,12 +97,12 @@ def fake_download(monkeypatch):
     """Serve body for every urlopen call and record the URLs; no network."""
     calls = []
 
-    def serve(body):
+    def serve(body, redirected_to=None):
         def urlopen(url, timeout):
             calls.append((url, timeout))
             if isinstance(body, Exception):
                 raise body
-            return FakeResponse(body)
+            return FakeResponse(body, redirected_to or url)
         monkeypatch.setattr(scitags.urllib.request, "urlopen", urlopen)
         return calls
     return serve
@@ -139,6 +146,24 @@ def test_only_https_is_fetched(fake_download):
     calls = fake_download(json.dumps(REGISTRY_JSON).encode())
     load_registry("http://scitags.org/api.json")
     assert calls == []
+
+
+def test_redirect_to_http_is_rejected(fake_download, tmp_path, caplog):
+    fake_download(json.dumps({"experiments": [{"expName": "evil", "expId": 3}]}).encode(),
+                  redirected_to="http://scitags.org/api.json")
+    cache = tmp_path / "scitags.json"
+    cache.write_text(json.dumps(REGISTRY_JSON))
+    registry = load_registry("https://scitags.org/api.json", str(cache))
+    # the cached registry is used and kept, not the body that came over http
+    assert registry.decode("206") == ("cms", "Analysis Input")
+    assert json.loads(cache.read_text()) == REGISTRY_JSON
+    assert "non-https" in caplog.text
+
+
+def test_redirect_to_https_is_followed(fake_download):
+    fake_download(json.dumps(REGISTRY_JSON).encode(), redirected_to="https://www.scitags.org/api.json")
+    registry = load_registry("https://scitags.org/api.json", bundled_file="/nonexistent")
+    assert registry.decode("145") == ("atlas", "Analysis Input")
 
 
 def test_without_url_cache_and_bundle_every_activity_is_unknown(fake_download, tmp_path):

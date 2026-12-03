@@ -7,7 +7,7 @@
 - Each xroot transfer is sent as one record in the WLCG transfer-monitoring format: times, operation, protocol and version, server technology, site, version and instance, source and destination IPs and sites, VO, activity, authentication method, file path, name and size, transferred volume, status code and message, storage-internal traffic and traffic scope. [docs/RECORD.md](docs/RECORD.md) describes every field.
 - The v1 fields `bytes_in`, `bytes_out`, `status`, `error_category` and `ipv6` are no longer sent. `ipver` is now `ipv4`, `ipv6` or `unknown` instead of `4` or `6`. IPv6 addresses are written in their RFC 5952 form.
 - Failed transfers are sent too, with their dCache status code and message. v1 sent successful transfers only.
-- `activity` comes from the SciTag (`scitag.flow`) the client sent, looked up in the SciTags registry, which is loaded once at startup from scitags.org, a cache file or the copy included with the converter.
+- `activity` comes from the SciTag (`scitag.flow`) the client sent, looked up in the SciTags registry, which is loaded once at startup from scitags.org, a cache file or the copy included with the converter. The download is used only over https, also after a redirect.
 
 ### Configuration
 

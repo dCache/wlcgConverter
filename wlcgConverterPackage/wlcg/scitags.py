@@ -113,10 +113,13 @@ def load_registry(url, cache_file=None, bundled_file=BUNDLED_FILE):
 
 
 def _fetch(url):
-    """Download and parse the registry JSON; https only, at most MAX_REGISTRY_BYTES."""
+    """Download and parse the registry JSON; https only, also after redirects, at most MAX_REGISTRY_BYTES."""
     if not url.startswith("https://"):
         raise ValueError("only https URLs are used")
     with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT_SECONDS) as response:
+        # urllib follows redirects, also to http://; such a body could have been altered on the way
+        if not response.geturl().startswith("https://"):
+            raise ValueError("redirected to a non-https URL: %s" % response.geturl())
         body = response.read(MAX_REGISTRY_BYTES + 1)
     if len(body) > MAX_REGISTRY_BYTES:
         raise ValueError("response larger than %d bytes" % MAX_REGISTRY_BYTES)
