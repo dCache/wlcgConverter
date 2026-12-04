@@ -24,6 +24,7 @@ import yaml
 from kafka import KafkaConsumer
 from kafka.errors import KafkaError
 from kafka.serializer import Deserializer
+from kafka.structs import OffsetAndMetadata
 
 from wlcg.config import Config, ConfigError
 from wlcg.files import BillingFileError, BillingFiles, BillingFormatError
@@ -274,12 +275,39 @@ class BillingConsumer(BatchSource):
                                       bootstrap_servers=servers,
                                       enable_auto_commit=False,
                                       value_deserializer=BillingDeserializer())
+        # partitions whose start position was already checked by _commit_start()
+        self.checked = set()
         logger.info("Connection to Kafka established.")
 
     def poll(self):
         """Up to BATCH_SIZE messages of all partitions; waits at most 1 s for the first."""
         batch = self.consumer.poll(timeout_ms=1000, max_records=BATCH_SIZE)
+        self._commit_start(batch)
         return [message for messages in batch.values() for message in messages]
+
+    def _commit_start(self, batch):
+        """
+        Commit where a partition starts if this group never committed it, e.g. at the first
+        start with a new group, before its first batch is processed. Otherwise a first batch
+        that is not delivered leaves nothing committed, the restart begins again at the then
+        current end of the topic, and that batch and everything written meanwhile are skipped.
+        """
+        start = {}
+        for tp in self.consumer.assignment():
+            if tp in self.checked:
+                continue
+            if self.consumer.committed(tp) is None:
+                messages = batch.get(tp)
+                offset = messages[0].offset if messages else self.consumer.position(tp)
+                if offset is None:
+                    # the position is not known yet: check this partition again at the next poll
+                    continue
+                start[tp] = OffsetAndMetadata(offset, "", -1)
+            self.checked.add(tp)
+        if start:
+            self.consumer.commit(start)
+            logger.info("New consumer group: starting at the end of partition(s) %s of the topic.",
+                        ", ".join(str(tp.partition) for tp in sorted(start)))
 
     def commit(self):
         """Commit the offsets of everything polled so far."""
