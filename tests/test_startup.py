@@ -1,6 +1,8 @@
 """Startup and shutdown of main(): Kafka unreachable, and the broker connection when send_data is on."""
 
 import logging
+import os
+import signal
 import sys
 
 import pytest
@@ -60,6 +62,8 @@ def test_main_connects_to_the_broker_and_disconnects_at_the_end(monkeypatch, tmp
 
         def run(self, converter):
             calls.append(("run", type(converter.sender).__name__))
+            # an admin asking for the status line while the converter runs
+            os.kill(os.getpid(), signal.SIGUSR1)
             raise KeyboardInterrupt()
 
     monkeypatch.setattr(wlcgConverter.stomp, "Connection12", FakeStomp)
@@ -79,6 +83,7 @@ def test_main_connects_to_the_broker_and_disconnects_at_the_end(monkeypatch, tmp
     with caplog.at_level(logging.INFO, logger="wlcgConverter"):
         wlcgConverter.main()
     assert "wlcgConverter %s starting: input kafka, sending to the AMQ broker on." % __version__ in caplog.text
+    assert "0 billing messages read" in caplog.text and "Now: connecting to the AMQ broker" in caplog.text
     assert calls == [
         ("connection", [("broker.example.org", 61123)], (10000, 10000)),
         ("set_ssl", str(ca)),

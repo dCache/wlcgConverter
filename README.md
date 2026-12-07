@@ -126,6 +126,12 @@ Troubleshooting the service is best done with the information provided by the fo
 ```
 journalctl -u wlcgConverter.service
 ```
+Once an hour the converter logs a status line: how many billing messages it read, how many records it converted, sent and skipped, when it last committed a batch, and what it is doing now. To get that line at once, e.g. when you suspect it is stuck, send it the signal `SIGUSR1`; it answers even while it waits for Kafka or the broker:
+```
+systemctl kill -s USR1 wlcgConverter.service      # systemd
+docker kill --signal USR1 <container>             # Docker
+kubectl exec <pod> -- kill -USR1 1                # Kubernetes
+```
 
 You can file an issue via [github](https://github.com/dCache/wlcgConverter/issues). 
 

@@ -10,6 +10,7 @@ Original author (version 1): sandro.grizzo@desy.de
 """
 
 import argparse
+import datetime
 import json
 import logging
 import logging.config
@@ -17,6 +18,7 @@ import os
 import signal
 import sys
 import threading
+import time
 import uuid
 
 import stomp
@@ -41,6 +43,54 @@ RECEIPT_TIMEOUT_SECONDS = 60
 # STOMP heart-beats in ms, both ways, if the broker agrees: a connection dropped without a
 # close (e.g. by a firewall) is noticed within 1.5 times that, not only at the next batch
 HEARTBEAT_MS = 10000
+# how often run() logs the status line; SIGUSR1 logs it at any time
+REPORT_SECONDS = 3600
+
+
+class Status:
+    """
+    What the converter did since the last report and what it is doing now. run() logs it
+    once an hour; SIGUSR1 (systemctl kill -s USR1 wlcgConverter) logs it at once, also while
+    the loop waits for Kafka or the broker.
+    """
+
+    def __init__(self, sending, clock=time.monotonic, now=datetime.datetime.now):
+        self.sending = sending
+        self.clock, self.now = clock, now
+        self.activity, self.activity_since = "starting", now()
+        self.last_commit = None
+        self._new_period()
+
+    def _new_period(self):
+        self.period_start, self.period_since = self.clock(), self.now()
+        self.read = self.records = self.sent = self.skipped = 0
+
+    def doing(self, activity):
+        """What the converter does now; the time is kept while the activity stays the same."""
+        if activity != self.activity:
+            self.activity, self.activity_since = activity, self.now()
+
+    def committed(self, read, counts):
+        """A batch of read billing messages was committed, with the converter's counts for it."""
+        self.read += read
+        self.records += counts["records"]
+        self.sent += counts["sent"]
+        self.skipped += counts["skipped"]
+        self.last_commit = self.now()
+
+    def line(self):
+        sent = "%d sent to the AMQ broker" % self.sent if self.sending else "none sent (send_data is off)"
+        last = self.last_commit.strftime("%Y-%m-%d %H:%M:%S") if self.last_commit else "none yet"
+        return ("Since %s: %d billing messages read, %d records converted, %s, %d skipped; last batch committed: "
+                "%s. Now: %s, since %s." % (self.period_since.strftime("%Y-%m-%d %H:%M:%S"), self.read,
+                                            self.records, sent, self.skipped, last, self.activity,
+                                            self.activity_since.strftime("%Y-%m-%d %H:%M:%S")))
+
+    def report_if_due(self):
+        """Log the line and start a new period once REPORT_SECONDS have passed."""
+        if self.clock() - self.period_start >= REPORT_SECONDS:
+            logger.info(self.line())
+            self._new_period()
 
 
 class DeliveryError(Exception):
@@ -80,10 +130,16 @@ class WlcgConverter:
     wait for the broker's confirmation. sender is an AmqSender, or None without send_data.
     """
 
-    def __init__(self, conf, sender=None, registry=None):
+    def __init__(self, conf, sender=None, registry=None, status=None):
         self.conf = conf
         self.sender = sender
         self.registry = registry
+        self.status = status or Status(conf["send_data"])
+        self.start_batch()
+
+    def start_batch(self):
+        """Reset the counts of the current batch, which run() adds to the status after the commit."""
+        self.counts = {"records": 0, "sent": 0, "skipped": 0}
 
     def process(self, message):
         """Convert one billing message and pass the record to the outputs; other messages are skipped."""
@@ -91,6 +147,7 @@ class WlcgConverter:
         if not isinstance(billing, dict):
             # not JSON at all (decode_message gave None), or JSON that is not an object
             logger.warning("Skipped a billing message that is not a JSON object.")
+            self.counts["skipped"] += 1
             return
         # failed transfers are converted too, with their native status code and message
         if not is_wanted(billing, self.conf["protocol"]):
@@ -104,16 +161,19 @@ class WlcgConverter:
             logger.exception("Skipped a billing record that could not be converted "
                              "(pnfsid=%s, date=%s, cell=%s)", billing.get("pnfsid"),
                              billing.get("date"), billing.get("cellName"))
+            self.counts["skipped"] += 1
             return
 
         if self.conf["local_dump"]:
             with open(self.conf["path_to_converted_json_file"], 'a') as dump_file:
                 json.dump(record, dump_file)
                 dump_file.write('\n')
+        self.counts["records"] += 1
 
         if self.conf["send_data"] and self._passes_ip_filter(billing):
             body = json.dumps(record)
             self.sender.send(destination=self.conf["amq_topic"], body=body, content_type='application/json')
+            self.counts["sent"] += 1
             logger.debug("Queued for the AMQ broker: %s", body)
 
     def deliver(self):
@@ -250,16 +310,25 @@ class BatchSource:
         record is lost. Returns once stopping is set, after the batch in progress has been
         written, confirmed and committed.
         """
+        status = converter.status
         while not self.stopping:
+            status.report_if_due()
+            status.doing("waiting for billing messages")
             batch = self.poll()
             if not batch:
                 continue
             self.uncommitted = len(batch)
+            status.doing("converting %d billing messages" % len(batch))
+            converter.start_batch()
             for message in batch:
                 converter.process(message)
+            if converter.counts["sent"]:
+                status.doing("waiting for the AMQ broker to confirm %d records" % converter.counts["sent"])
             converter.deliver()
+            status.doing("committing a batch of %d billing messages" % len(batch))
             self.commit()
             self.uncommitted = 0
+            status.committed(len(batch), converter.counts)
         logger.info("Stopped after the last batch was committed.")
 
 
@@ -403,18 +472,25 @@ def main():
     logger.info("wlcgConverter %s starting: input %s, sending to the AMQ broker %s.",
                 __version__, conf["input"], "on" if conf["send_data"] else "off")
 
+    # SIGUSR1 logs the status line; set before connecting, since its default action ends the process
+    status = Status(conf["send_data"])
+    signal.signal(signal.SIGUSR1, lambda signum, frame: logger.info(status.line()))
+
     # SciTag names for the activity field; loaded once, never per record
+    status.doing("loading the SciTag registry")
     registry = load_registry(conf.scitags_url, conf.scitags_cache_file)
 
+    status.doing("opening the billing files" if conf["input"] == "file" else "connecting to Kafka")
     source = open_source(conf)
 
     connection = None
     sender = None
     if conf["send_data"]:
+        status.doing("connecting to the AMQ broker")
         connection = connect_to_broker(conf)
         sender = AmqSender(connection)
 
-    converter = WlcgConverter(conf, sender=sender, registry=registry)
+    converter = WlcgConverter(conf, sender=sender, registry=registry, status=status)
 
     # SIGTERM and Ctrl-C only ask run() to stop, so the batch in progress is finished:
     # no line of the local dump is cut and no batch is sent twice. A second signal stops at once.

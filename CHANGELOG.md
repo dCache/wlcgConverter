@@ -42,6 +42,7 @@
 
 ### Installation
 
+- Once an hour the converter logs a status line: billing messages read, records converted, sent and skipped, the time of the last committed batch, and what it is doing now. `SIGUSR1` logs it at once, also while the converter waits for Kafka or the broker.
 - The version is kept in one place, `wlcg.__version__`; `wlcgConverter.py --version` prints it and the converter logs it at startup, with the input and whether it sends.
 
 - Python 3.10 or newer is required. `requirements.txt` pins stomp.py 9.0.0, PyYAML 6.0.3, python-dateutil 3.0.0 and kafka-python 3.0.11.
