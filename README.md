@@ -1,5 +1,5 @@
 # WlcgConverter setup guide
-#### Version: 2.0 (2026-10-26) 
+The current release is in [CHANGELOG.md](CHANGELOG.md); a running converter logs its version at startup, and `wlcgConverter.py --version` prints it.  
 **Important Note:** dCache v9.2 is a minimum requirement for the successful operation of the wlcgConverter. <br>
 The billing records are read either from Apache Kafka or from dCache's JSON billing files. More information on configuring dCache for the use with Kafka can be found [here](https://www.dcache.org/documentation/Book-9.2/kafkaproducer.shtml); for the billing files see [Reading billing files instead of Kafka](#reading-billing-files-instead-of-kafka).
 <br>

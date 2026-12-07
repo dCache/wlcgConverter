@@ -1,5 +1,5 @@
 # this unit file is kept in /etc/systemd/system
-# Version: 2.0 (2026-10-26)
+# for wlcgConverter 2.x; the release is shown by: wlcgConverter.py --version
 
 [Unit]
 Description=Wlcg_Converter

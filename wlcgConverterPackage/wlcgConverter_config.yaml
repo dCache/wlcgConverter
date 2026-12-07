@@ -1,5 +1,5 @@
 ###################wlcgConverter config file ###########################
-#  Version: 2.0 (2026-10-26)
+#  for wlcgConverter 2.x; CHANGELOG.md lists the settings each release adds
 
 #config::authentication : ------------------one of the two logins is obligatory if send_data is True; both use TLS------------------------
 #x509 :

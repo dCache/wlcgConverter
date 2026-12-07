@@ -5,7 +5,7 @@ files, converts each xroot transfer into
 one WLCG transfer-monitoring record (docs/RECORD.md) and sends the records to the AMQ
 broker over verified TLS.
 
-Version 2.0. Author: anastasiia.chub@desy.de
+The version is wlcg.__version__ (wlcgConverter --version). Author: anastasiia.chub@desy.de
 Original author (version 1): sandro.grizzo@desy.de
 """
 
@@ -26,6 +26,7 @@ from kafka.errors import KafkaError
 from kafka.serializer import Deserializer
 from kafka.structs import OffsetAndMetadata
 
+from wlcg import __version__
 from wlcg.config import Config, ConfigError
 from wlcg.files import BillingFileError, BillingFiles, BillingFormatError
 from wlcg.net import match_networks, parse_ip
@@ -366,6 +367,7 @@ def main():
                     'record per xroot transfer to the AMQ broker.'
     )
     parser.add_argument(dest='path_to_config', help='path to wlcgConverter_config.yaml', type=str)
+    parser.add_argument('--version', action='version', version='wlcgConverter %s' % __version__)
     args = parser.parse_args()
 
     # until config::logging is applied, these errors go to stderr (the journal under systemd);
@@ -398,6 +400,8 @@ def main():
 
     if conf["verbose"]:
         logger.setLevel('DEBUG')
+    logger.info("wlcgConverter %s starting: input %s, sending to the AMQ broker %s.",
+                __version__, conf["input"], "on" if conf["send_data"] else "off")
 
     # SciTag names for the activity field; loaded once, never per record
     registry = load_registry(conf.scitags_url, conf.scitags_cache_file)

@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0 (2026-10-26)
+## 2.0.0 (unreleased)
 
 ### Record format
 
@@ -41,6 +41,8 @@
 - A file that got smaller is read again from the start; a file that vanished with unread lines is logged as a warning. Text-format billing files or a damaged read positions file stop the converter with exit code 2, read errors with exit code 1.
 
 ### Installation
+
+- The version is kept in one place, `wlcg.__version__`; `wlcgConverter.py --version` prints it and the converter logs it at startup, with the input and whether it sends.
 
 - Python 3.10 or newer is required. `requirements.txt` pins stomp.py 9.0.0, PyYAML 6.0.3, python-dateutil 3.0.0 and kafka-python 3.0.11.
 - The script imports the `wlcg` package next to it: install `wlcgConverter.py` and `wlcg/` together, as described in the README. The extensionless `wlcgConverter` is a symlink to `wlcgConverter.py`.

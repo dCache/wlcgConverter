@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 import wlcgConverter
+from wlcg import __version__
 
 
 def test_unreachable_kafka_exits_1_with_a_clear_message(monkeypatch, tmp_path, caplog):
@@ -29,7 +30,7 @@ def test_unreachable_kafka_exits_1_with_a_clear_message(monkeypatch, tmp_path, c
     assert "batch" not in caplog.text
 
 
-def test_main_connects_to_the_broker_and_disconnects_at_the_end(monkeypatch, tmp_path):
+def test_main_connects_to_the_broker_and_disconnects_at_the_end(monkeypatch, tmp_path, caplog):
     calls = []
 
     class FakeStomp:
@@ -75,7 +76,9 @@ def test_main_connects_to_the_broker_and_disconnects_at_the_end(monkeypatch, tmp
     config.write_text(yaml.safe_dump(raw))
     monkeypatch.setattr(sys, "argv", ["wlcgConverter", str(config)])
 
-    wlcgConverter.main()
+    with caplog.at_level(logging.INFO, logger="wlcgConverter"):
+        wlcgConverter.main()
+    assert "wlcgConverter %s starting: input kafka, sending to the AMQ broker on." % __version__ in caplog.text
     assert calls == [
         ("connection", [("broker.example.org", 61123)], (10000, 10000)),
         ("set_ssl", str(ca)),
