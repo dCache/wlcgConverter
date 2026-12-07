@@ -368,14 +368,26 @@ def main():
     parser.add_argument(dest='path_to_config', help='path to wlcgConverter_config.yaml', type=str)
     args = parser.parse_args()
 
-    with open(args.path_to_config, 'r') as config_file:
-        try:
+    # until config::logging is applied, these errors go to stderr (the journal under systemd);
+    # all of them exit 2: a restart reads the same file and fails the same way
+    try:
+        with open(args.path_to_config, 'r') as config_file:
             raw_config = yaml.safe_load(config_file) or {}
-        except yaml.YAMLError as e:
-            logger.error("Could not read %s: %s", args.path_to_config, e)
-            sys.exit(1)
-
-    logging.config.dictConfig(raw_config.get("config::logging"))
+    except (OSError, yaml.YAMLError) as e:
+        logger.error("Could not read the configuration %s: %s", args.path_to_config, e)
+        sys.exit(2)
+    if not isinstance(raw_config, dict):
+        logger.error("Invalid configuration in %s: the file must hold a YAML mapping", args.path_to_config)
+        sys.exit(2)
+    try:
+        logging.config.dictConfig(raw_config["config::logging"])
+    except KeyError:
+        logger.error("Invalid configuration in %s: the section config::logging is missing; copy it from the "
+                     "example wlcgConverter_config.yaml", args.path_to_config)
+        sys.exit(2)
+    except (ValueError, TypeError, AttributeError, ImportError) as e:
+        logger.error("Invalid configuration in %s: config::logging: %s", args.path_to_config, e)
+        sys.exit(2)
 
     # empty values are dropped, missing or invalid settings stop the converter
     try:

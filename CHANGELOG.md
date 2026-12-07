@@ -12,7 +12,7 @@
 ### Configuration
 
 - New obligatory settings: `server_site` and `server_version`. New optional settings: `server_technology`, `storage_instance`, `local_networks`, `file_name_strip_prefixes`, `scitags_url`, `scitags_cache_file`.
-- The configuration is checked at startup. A missing or invalid setting stops the converter with exit code 2 and a message naming the setting. Blank `local_dump`, `send_data`, `verbose` and `ip_filter_is_active` mean `False`; blank `protocol` means `Xrootd`.
+- The configuration is checked at startup. A missing or invalid setting stops the converter with exit code 2 and a message naming the setting; so does a config file that is missing, not valid YAML, or without a usable `config::logging` section. Blank `local_dump`, `send_data`, `verbose` and `ip_filter_is_active` mean `False`; blank `protocol` means `Xrootd`.
 
 ### Sending to CERN
 

@@ -158,9 +158,44 @@ def test_main_makes_new_files_private(tmp_path, monkeypatch):
     # recorded, not set: the umask is process-wide and would change pytest's own files
     monkeypatch.setattr(wlcgConverter.os, "umask", masks.append)
     monkeypatch.setattr(sys, "argv", ["wlcgConverter", str(tmp_path / "missing.yaml")])
-    with pytest.raises(OSError):
+    with pytest.raises(SystemExit):
         wlcgConverter.main()
     assert masks == [0o077]
+
+
+def run_main(tmp_path, monkeypatch, text):
+    """main() with a config file holding text; returns its exit code."""
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(text)
+    monkeypatch.setattr(sys, "argv", ["wlcgConverter", str(config_file)])
+    with pytest.raises(SystemExit) as exit_info:
+        wlcgConverter.main()
+    return exit_info.value.code
+
+
+def test_missing_config_file_exits_2(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(sys, "argv", ["wlcgConverter", str(tmp_path / "missing.yaml")])
+    with caplog.at_level(logging.ERROR, logger="wlcgConverter"), pytest.raises(SystemExit) as exit_info:
+        wlcgConverter.main()
+    assert exit_info.value.code == 2
+    assert "Could not read the configuration" in caplog.text and "missing.yaml" in caplog.text
+
+
+@pytest.mark.parametrize("text, message", [
+    ("server_site: [unclosed", "Could not read the configuration"),
+    ("- a list\n- not a mapping", "must hold a YAML mapping"),
+    (yaml.safe_dump(KAFKA), "config::logging is missing"),
+    (yaml.safe_dump(dict(KAFKA, **{"config::logging": None})), "config::logging"),
+    (yaml.safe_dump(dict(KAFKA, **{"config::logging": {"handlers": {}}})), "config::logging"),
+    (yaml.safe_dump(dict(KAFKA, **{"config::logging": {"version": 1,
+                                                       "handlers": {"h": {"class": "no.such.Handler"}}}})),
+     "config::logging"),
+])
+def test_unusable_config_file_exits_2(tmp_path, monkeypatch, caplog, text, message):
+    with caplog.at_level(logging.ERROR, logger="wlcgConverter"):
+        assert run_main(tmp_path, monkeypatch, text) == 2
+    assert message in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 # --- input: file ---------------------------------------------------------------------------------
