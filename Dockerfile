@@ -1,5 +1,5 @@
 # Python 3.10 is the minimum (stomp.py 9); 3.12 is a maintained release
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # All dependencies install as prebuilt wheels or pure Python, so no compiler is needed
 # Copy requirements and install Python dependencies
