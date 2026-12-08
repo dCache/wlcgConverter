@@ -1,5 +1,7 @@
 # Kubernetes Deployment for wlcgConverter
 
+This deployment reads billing records from Kafka. For dCache's billing files, the pod also needs the billing directory mounted read-only and a persistent volume for `/var/lib/wlcg_converter`; see [Docker and Kubernetes](../README.md#docker-and-kubernetes) in the main README.
+
 ## Quick Start
 
 1. **Create a Secret with your complete configuration file:**

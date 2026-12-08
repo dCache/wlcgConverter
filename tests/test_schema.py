@@ -128,6 +128,26 @@ def test_bad_date(conf, date):
     assert (record["start_time"], record["end_time"]) == (None, None)
 
 
+def test_multi_day_transfer_keeps_its_full_duration(conf):
+    # transfers of up to about 86 h are seen in the billing; the duration is not capped
+    hours_86 = 86 * 3600 * 1000
+    record = build_record(billing_record(mover={"transferTime": hours_86}), conf)
+    assert record["end_time"] == 1789396298362
+    assert record["start_time"] == 1789396298362 - hours_86
+
+
+def test_volume_larger_than_file_size_is_passed_through(conf):
+    # seen in 0.1-0.5 % of the billing records; sent as dCache bills it
+    record = build_record(billing_record(top={"fileSize": 1000}, mover={"transferSize": 5000}), conf)
+    assert (record["file_size"], record["transferred_volume"]) == (1000, 5000)
+
+
+def test_long_error_message_is_passed_through_whole(conf):
+    message = "Pool error: " + "x" * 5000
+    record = build_record(billing_record(top={"status": {"code": 10006, "msg": message}}), conf)
+    assert (record["status_code"], record["error_message"]) == (10006, message)
+
+
 def test_file_path_is_transfer_path_not_billing_path(conf):
     record = build_record(billing_record(), conf)
     assert record["file_path"] == PFN

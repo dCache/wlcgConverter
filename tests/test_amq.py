@@ -91,6 +91,19 @@ def test_tls_files_must_exist(files, key):
         amq_conf(files, **settings)
 
 
+@pytest.mark.parametrize("value, port", [("61123", 61123), (" 61123 ", 61123), (61123, 61123), (1, 1), (65535, 65535)])
+def test_tls_port_is_a_number(files, value, port):
+    conf = amq_conf(files, username="u", password="p", amq_port_tls=value)
+    assert conf["amq_port_tls"] == port
+
+
+@pytest.mark.parametrize("value", ["61123x", "", "-1", "6112.3", 0, 65536, 612230, 61123.0, True, ["61123"]])
+def test_bad_tls_port_stops_at_startup(files, value):
+    # caught by the config check (exit 2), not at the first connect (exit 1, restarted every 30 s)
+    with pytest.raises(ConfigError, match="amq_port_tls.*port number"):
+        amq_conf(files, username="u", password="p", amq_port_tls=value)
+
+
 def test_files_are_not_checked_without_send_data():
     conf = make_config(send_data=False, amq_ca_certs="/nonexistent/ca.pem")
     assert conf["send_data"] is False

@@ -10,6 +10,7 @@ import pytest
 import yaml
 from kafka.errors import KafkaTimeoutError
 from kafka.serializer import Deserializer
+from kafka.structs import TopicPartition
 
 import wlcgConverter
 from conftest import billing_record, make_config
@@ -134,18 +135,44 @@ class FakeConsumer:
     def __init__(self, batches):
         self.batches = list(batches)
         self.commits = 0
+        self.start_commits = []
+        self.looked_up = []
 
     def poll(self, timeout_ms, max_records):
         if not self.batches:
             raise EndOfTest()
         return self.batches.pop(0)
 
-    def commit(self):
+    def commit(self, offsets=None):
         if self.commit_error:
             raise self.commit_error
-        self.commits += 1
+        if offsets is None:
+            self.commits += 1
+        else:
+            self.start_commits.append({tp: o.offset for tp, o in offsets.items()})
 
+    # a group that has committed before; partitions are not modelled
     commit_error = None
+    partitions = {}
+    start_commits = ()
+
+    def assignment(self):
+        return set(self.partitions)
+
+    def committed(self, tp):
+        self.looked_up.append(tp)
+        return self.partitions[tp]["committed"]
+
+    def position(self, tp):
+        return self.partitions[tp]["end"]
+
+
+def billing_consumer(fake):
+    """A BillingConsumer around a fake KafkaConsumer, without connecting."""
+    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
+    consumer.consumer = fake
+    consumer.checked = set()
+    return consumer
 
 
 def kafka_batch(*records):
@@ -153,14 +180,65 @@ def kafka_batch(*records):
 
 
 def run_loop(conf, sender, batches):
-    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
-    consumer.consumer = FakeConsumer(batches)
+    consumer = billing_consumer(FakeConsumer(batches))
     converter = wlcgConverter.WlcgConverter(conf, sender=sender)
     try:
         consumer.run(converter)
     except EndOfTest:
         pass
     return consumer.consumer
+
+
+Record = namedtuple("Record", "value offset")
+P0, P1 = TopicPartition("billing-test", 0), TopicPartition("billing-test", 1)
+
+
+def new_group(*batches):
+    """Two partitions this group never committed: 0 ends at offset 100, 1 at 50."""
+    fake = FakeConsumer(batches)
+    fake.partitions = {P0: {"committed": None, "end": 100}, P1: {"committed": None, "end": 50}}
+    return fake
+
+
+def test_a_new_group_commits_its_start_before_the_first_batch():
+    sender, _ = sender_with("silent")
+    fake = new_group({P0: [Record(billing_record(), 100), Record(billing_record(), 101)]})
+    consumer = billing_consumer(fake)
+    with pytest.raises(DeliveryError):
+        consumer.run(wlcgConverter.WlcgConverter(amq_config(), sender=sender))
+    # the batch was not delivered, but the restart begins at its first message, not at the new end
+    assert fake.start_commits == [{P0: 100, P1: 50}]
+    assert fake.commits == 0
+
+
+def test_the_start_is_checked_once_per_partition():
+    fake = new_group({P0: [Record(billing_record(), 100)]}, {}, {P1: [Record(billing_record(), 50)]})
+    run_loop_with(fake, make_config())
+    assert fake.start_commits == [{P0: 100, P1: 50}]
+    assert sorted(fake.looked_up) == [P0, P1]
+    assert fake.commits == 2            # the empty poll commits nothing
+
+
+def test_an_unknown_position_is_checked_again_at_the_next_poll():
+    fake = new_group({}, {})
+    fake.partitions[P1]["end"] = None
+    run_loop_with(fake, make_config())
+    assert fake.start_commits == [{P0: 100}]
+    assert sorted(fake.looked_up) == [P0, P1, P1]
+
+
+def test_a_group_that_committed_before_commits_no_start():
+    fake = new_group({P0: [Record(billing_record(), 7)]})
+    fake.partitions = {P0: {"committed": 7, "end": 100}}
+    run_loop_with(fake, make_config())
+    assert fake.start_commits == []
+    assert fake.commits == 1
+
+
+def run_loop_with(fake, conf):
+    consumer = billing_consumer(fake)
+    with pytest.raises(EndOfTest):
+        consumer.run(wlcgConverter.WlcgConverter(conf))
 
 
 def amq_config(**overrides):
@@ -180,8 +258,7 @@ def test_each_confirmed_batch_is_committed():
 
 def test_unconfirmed_batch_is_not_committed():
     sender, _ = sender_with("silent")
-    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
-    consumer.consumer = FakeConsumer([kafka_batch(billing_record())])
+    consumer = billing_consumer(FakeConsumer([kafka_batch(billing_record())]))
     with pytest.raises(DeliveryError):
         consumer.run(wlcgConverter.WlcgConverter(amq_config(), sender=sender))
     assert consumer.consumer.commits == 0
@@ -197,8 +274,7 @@ def test_local_dump_failure_stops_before_sending_or_committing(tmp_path):
     # before, an unwritable dump file made the record vanish without a log line
     sender, stomp = sender_with("confirm")
     conf = amq_config(local_dump=True, path_to_converted_json_file=str(tmp_path / "missing-dir" / "out.json"))
-    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
-    consumer.consumer = FakeConsumer([kafka_batch(billing_record())])
+    consumer = billing_consumer(FakeConsumer([kafka_batch(billing_record())]))
     with pytest.raises(OSError):
         consumer.run(wlcgConverter.WlcgConverter(conf, sender=sender))
     assert (consumer.consumer.commits, stomp.frames) == (0, [])
@@ -215,8 +291,8 @@ def test_without_send_data_the_batch_is_committed_after_the_dump(tmp_path):
 def test_a_stop_request_finishes_the_batch_in_progress(tmp_path):
     dump = tmp_path / "out.json"
     conf = make_config(local_dump=True, path_to_converted_json_file=str(dump))
-    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
-    consumer.consumer = FakeConsumer([kafka_batch(billing_record(), billing_record()), kafka_batch(billing_record())])
+    consumer = billing_consumer(FakeConsumer([kafka_batch(billing_record(), billing_record()),
+                                              kafka_batch(billing_record())]))
     converter = wlcgConverter.WlcgConverter(conf)
     process = converter.process
 
@@ -232,8 +308,8 @@ def test_a_stop_request_finishes_the_batch_in_progress(tmp_path):
 
 
 def test_the_loop_counts_the_messages_read_since_the_last_commit():
-    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
-    consumer.consumer = FakeConsumer([kafka_batch(billing_record()), kafka_batch(billing_record(), billing_record())])
+    consumer = billing_consumer(FakeConsumer([kafka_batch(billing_record()),
+                                              kafka_batch(billing_record(), billing_record())]))
     converter = wlcgConverter.WlcgConverter(make_config())
     consumer.consumer.batches.append({})
     process = converter.process
@@ -251,8 +327,7 @@ def test_the_loop_counts_the_messages_read_since_the_last_commit():
 
 
 def test_a_failed_commit_leaves_the_batch_counted():
-    consumer = wlcgConverter.BillingConsumer.__new__(wlcgConverter.BillingConsumer)
-    consumer.consumer = FakeConsumer([kafka_batch(billing_record(), billing_record())])
+    consumer = billing_consumer(FakeConsumer([kafka_batch(billing_record(), billing_record())]))
     consumer.consumer.commit_error = KafkaTimeoutError("commit timed out")
     with pytest.raises(KafkaTimeoutError):
         consumer.run(wlcgConverter.WlcgConverter(make_config()))

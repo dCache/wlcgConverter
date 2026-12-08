@@ -1,88 +1,89 @@
-###################wlcgConverter config file ###########################
-#  Version: 2.0 (2026-10-26)
+# wlcgConverter configuration, for wlcgConverter 2.x
+# The README's "Configuration" section describes every setting; CHANGELOG.md lists the settings each release adds.
+# Values marked "obligatory" must be set; the converter checks them at startup and exits with code 2 naming any
+# setting that is missing or invalid. Blank means not set.
 
-#config::authentication : ------------------one of the two logins is obligatory if send_data is True; both use TLS------------------------
-#x509 :
-path_to_cert:               #<-----client certificate for the broker login; used when path_to_key is set too. E.g.:"/etc/wlcg_converter/certs/hostcert.pem"
-path_to_key:                #<-----key of that certificate. E.g.:"/etc/wlcg_converter/certs/hostkey.pem"
-#passw_auth :
-username:                   #<-----used when no certificate and key are set
+# --- Input: where the billing records come from (use one, never both: every record would be sent twice) -------------
+input: "kafka"                    # (optional) default: kafka. 'kafka' reads the Kafka topic below; 'file' reads
+                                  # dCache's JSON billing files (billing.format.json=true) from <billing_dir>
+kafka_broker_incoming:            # (obligatory if input is kafka) Kafka broker addresses as a list.
+                                  # E.g.: ["kafka1.example.org:9092", "kafka2.example.org:9092"]
+topic:                            # (obligatory if input is kafka) Kafka topic of dCache's billing. E.g.: "billing"
+billing_dir:                      # (obligatory if input is file) dCache's billing.text.dir, readable by the service
+                                  # user. E.g.: "/var/lib/dcache/billing". The read positions are kept in
+                                  # /var/lib/wlcg_converter/billing_positions.json
+
+# --- This storage: written into every record (see docs/RECORD.md) --------------------------------------------------
+instance:                         # (obligatory) name of the dCache instance. E.g.: "main". Names the Kafka consumer
+                                  # group (wlcgConverter-<instance>-consumer) and is the default of <storage_instance>
+server_site:                      # (obligatory) WLCG site name of this storage, quoted. E.g.: "EXAMPLE-SITE"
+server_version:                   # (obligatory) dCache release of this instance, quoted. E.g.: "11.2.11"
+server_technology: "dcache"       # (optional) default: dcache
+storage_instance:                 # (optional) instance name sent in the record; default: <instance>
+
+# --- Sending to CERN's broker (records are only sent over TLS) -----------------------------------------------------
+send_data: False                  # (optional) default: False. MUST be set to True to send records to CERN
+amq_host: "dashb-lb-mb.cern.ch"   # (obligatory if send_data is True) the broker's host name; its certificate must be
+                                  # issued for this name
+amq_port_tls: "61123"             # (obligatory if send_data is True) TLS port of the broker
+amq_port: "61113"                 # (not used) records are only sent over TLS, to <amq_port_tls>
+amq_topic: "/topic/xrootd.dcache" # (obligatory if send_data is True)
+amq_ca_certs:                     # (obligatory if send_data is True) PEM file with the CA certificates that signed the
+                                  # broker's certificate. E.g.: "/etc/wlcg_converter/certs/broker-ca.pem"
+# Login: one of the two is obligatory if send_data is True. The certificate is used when both of its paths are set.
+path_to_cert:                     # client certificate. E.g.: "/etc/wlcg_converter/certs/hostcert.pem"
+path_to_key:                      # key of that certificate. E.g.: "/etc/wlcg_converter/certs/hostkey.pem"
+username:                         # used when no certificate and key are set
 password:
 
-#config::AMQ :
-amq_host: "dashb-lb-mb.cern.ch"                         #(obligatory if send_data is True) the broker's host name; its certificate must be issued for this name
-amq_port: "61113"                                    #(not used) records are only sent over TLS, to <amq_port_tls>
-amq_port_tls: "61123"                                   #(obligatory if send_data is True) TLS port of the broker
-amq_ca_certs:                                           #(obligatory if send_data is True)<-----PEM file with the CA certificates that signed the broker's certificate; without it the broker is not verified. E.g.: "/etc/wlcg_converter/certs/cern-ca.pem"
-amq_topic: "/topic/xrootd.dcache"                       #(obligatory if send_data is True)
+# --- Optional -----------------------------------------------------------------------------------------------------
+protocol: "Xrootd"                # default: Xrootd; billing records of other protocols are skipped
+local_networks:                   # client IPs in these CIDRs belong to <server_site>: traffic_scope LAN.
+                                  # E.g.: ["192.0.2.0/24", "2001:db8::/32"]
+file_name_strip_prefixes: []      # prefixes removed from file_path to build file_name; the longest match wins.
+                                  # E.g.: ["/pnfs/example.org/data"]
+scitags_url: "https://scitags.org/api.json"  # SciTags registry for the activity field; https only, read once at startup
+scitags_cache_file:               # the download is saved here and used when a later download fails; the directory must
+                                  # be writable. E.g.: "/var/lib/wlcg_converter/scitags.json"
 
-#config::ip_filter :
-ip_filter_is_active: False                             #(optional)<------configure if ip filtering of specified subnets is desired. (optional)
-ipv4_network_address :                           #if <ip_filter_is_active> is set to True, set an ipv4 subnet, an ipv6 subnet or both, each as address and cidr. E.g.: '192.0.2.0'
-ipv4_cidr :                                                   #netmask of the ipv4 subnet in cidr notation. E.g.: '24'
-ipv6_network_address :                          #base address of the ipv6 subnet. E.g.: '2001:db8::'
-ipv6_cidr :                                                 #netmask of the ipv6 subnet in cidr notation. E.g.: '32'. Invalid subnets stop the converter at startup (exit code 2)
+# Local copy of the converted records
+local_dump: False                 # default: False. True appends every converted record to <path_to_converted_json_file>
+path_to_converted_json_file:      # (obligatory if local_dump is True)
+                                  # E.g.: "/var/lib/wlcg_converter/wlcg_converted.json"
 
-#config::options :
-protocol: "Xrootd"                                     #(optional) default: Xrootd; billing records of other protocols are skipped
-local_dump: False                                     #(optional) if set to True  a local dump of the converted json is made to a location specified under 'path_to_converted_json_file '(optional)
-verbose: False                                             #(optional) if set to True a high amount of logging output for debugging is written to the path specified below under 'filename'. Usually /var/log/ (optional)
-send_data: False                       #(optional) default: False<-----MUST be set to True to start sending records to CERN
+# IP filter: records of clients in these subnets are not sent
+ip_filter_is_active: False        # default: False. If True, set an IPv4 subnet, an IPv6 subnet or both
+ipv4_network_address:             # E.g.: "192.0.2.0"
+ipv4_cidr:                        # E.g.: "24"
+ipv6_network_address:             # E.g.: "2001:db8::"
+ipv6_cidr:                        # E.g.: "32"
 
-#config::path to local dump file :
-path_to_converted_json_file :           # only obligatory if  "local_dump" is set to True. E.g.: "/path/to/wlcg_converted.json"
+# Debug output: also needs level DEBUG in the logger and the handlers of config::logging below
+verbose: False                    # default: False
 
-#config::input :
-input: "kafka"                    #(optional) default: kafka. 'kafka' reads the billing topic below; 'file' reads dCache's JSON billing files (billing.format.json=true) from <billing_dir>. Use one, never both: every record would be sent twice
-billing_dir:                      #(obligatory if input is file) dCache's billing.text.dir, readable by the service user. E.g.: "/var/lib/dcache/billing". The read positions are kept in /var/lib/wlcg_converter/billing_positions.json
-
-#config::kafka:
-kafka_broker_incoming:            #(obligatory if input is kafka)<------your local kafka broker addresses as a list. E.g: ['it-kafka-broker42.site.com:1234', 'it-kafka-broker007.site.com:5678']
-
-
-#config::log_archiver :
-instance :                                  # (obligatory) <-----name of the instance used for your kafka stream. E.g.: 'cms'  (obligatory)
-topic :                                        # (obligatory if input is kafka)<------name of the kafka topic used by your kafka brokers. E.g.: 'billing-cms'
-
-#config::schema : ---------------------settings for the v2 WLCG transfer record (see docs/RECORD.md)----------------------------------------
-server_technology: "dcache"                    #(optional) default: dcache
-server_site:                                    #(obligatory)<-----WLCG site name of this storage, as a quoted string. E.g.: "DESY-HH" (obligatory)
-server_version:                                 #(obligatory)<-----dCache release of this instance, as a quoted string. E.g.: "10.2.5" (obligatory)
-storage_instance:                               #(optional) name of the dCache instance; defaults to <instance>
-local_networks:                                 #(optional) client IPs in these CIDRs belong to <server_site> => traffic_scope LAN. E.g.: ["131.169.0.0/16", "2001:638:700::/48"]
-file_name_strip_prefixes: []                    #(optional) prefixes removed from file_path to build file_name; longest match wins. E.g.: ["/pnfs/desy.de/cms/tier2"]
-
-#config::scitags : ----------------------SciTags registry for the activity field (see docs/RECORD.md)-----------------------------------------------
-scitags_url: "https://scitags.org/api.json"     #(optional) https only; downloaded once at startup
-scitags_cache_file:                             #(optional) the download is saved here and used when it fails; the directory must be writable. E.g.: "/var/lib/wlcg_converter/scitags.json"
-
-#config::logging:------------------all denoted options below are optional---------------------------------------------------------------------
-config::logging :
-        version: 1
-        formatters:
-                simple:
-                        format: "\n%(asctime)s - [%(name)s] - [%(funcName)s] - [%(levelname)s] - %(message)s"
-        handlers:
-                console:
-                        class: logging.StreamHandler
-                        level: INFO                                     #<----change to DEBUG if very verbose output is needed for debugging (optional)
-                        formatter: simple
-                        stream: ext://sys.stdout
-                file:
-                        class: logging.FileHandler
-                        level: INFO                                     #<----change to DEBUG if very verbose output is needed for debugging (optional)
-                        formatter: simple
-                        filename: /var/log/wlcg_converter/wlcg_converter.log  # <----configure the path to the .log file; the directory must be writable by the service user (optional)
-                        mode: a
-        loggers:
-                wlcgConverter:
-                        level: INFO                             #<----change to DEBUG if very verbose output is needed for debugging (optional)
-                        handlers: [ console, file ]
-                        propagate: no
-        root:
-                level: DEBUG
-                handlers: [ console, file ]
-
-#######################################################################################################
-                
-
+# --- Logging (obligatory section; Python's logging.config.dictConfig format) --------------------------------------
+config::logging:
+  version: 1
+  formatters:
+    simple:
+      format: "\n%(asctime)s - [%(name)s] - [%(funcName)s] - [%(levelname)s] - %(message)s"
+  handlers:
+    console:
+      class: logging.StreamHandler
+      level: INFO                 # DEBUG for debug output
+      formatter: simple
+      stream: ext://sys.stdout
+    file:
+      class: logging.FileHandler
+      level: INFO                 # DEBUG for debug output
+      formatter: simple
+      filename: /var/log/wlcg_converter/wlcg_converter.log  # the directory must be writable by the service user
+      mode: a
+  loggers:
+    wlcgConverter:
+      level: INFO                 # DEBUG for debug output
+      handlers: [console, file]
+      propagate: no
+  root:
+    level: DEBUG
+    handlers: [console, file]
