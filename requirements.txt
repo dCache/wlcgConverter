@@ -1,5 +1,5 @@
 # Exact versions, tested on Python 3.10, 3.12 and 3.14. Python 3.10 is the minimum (stomp.py 9).
 stomp.py==9.0.0
 PyYAML==6.0.3
-python-dateutil==3.0.0
+python-dateutil==4.0.0
 kafka-python==3.0.11
