@@ -213,7 +213,7 @@ docker kill --signal USR1 <container>             # Docker
 kubectl exec <pod> -- kill -USR1 1                # Kubernetes
 ```
 
-systemd restarts the converter without a message of its own. An outage of Kafka or the broker shows in the journal as an error every 30 seconds while it lasts; to see how often the converter was restarted:
+systemd restarts the converter without a message of its own. While the broker cannot be reached, the converter stops and is restarted every 30 seconds, with an error each time. When Kafka cannot be reached between batches, the converter keeps running: kafka-python logs a few errors (loggers `kafka.*`) every 10 seconds or so, and the converter continues once Kafka is back. To see how often the converter was restarted:
 ```
 systemctl show -p NRestarts wlcgConverter.service
 ```
