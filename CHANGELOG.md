@@ -22,6 +22,7 @@
 - The IP filter subnets are checked at startup: an invalid or half-set subnet stops the converter with exit code 2. One family is enough; v1 stopped with a `KeyError` when only one was set. IPv4-mapped client addresses are matched as IPv4, and while the filter is on, a record whose client address cannot be read is not sent.
 - The broker connection asks for STOMP heart-beats every 10 seconds in both directions. If the broker agrees, a connection dropped without a close, e.g. by a firewall, is noticed after about 15 seconds instead of at the end of the 60-second wait for the next batch's receipt.
 - Kafka offsets are committed only after the broker confirms a batch of records with a STOMP receipt. If a batch is not confirmed, the converter stops with exit code 1 and sends the batch again at the next start, so a record can arrive twice but is not lost. v1 let Kafka commit every 5 seconds whatever had been read: records sent into a dropped connection were lost without a log line.
+- A broker that cannot be reached at startup is logged in one line instead of a traceback; the converter exits with code 1, so systemd tries again.
 - A new consumer group (the first start) commits where it starts in each partition before its first batch, so a first batch that is not confirmed is read again at the next start instead of being skipped.
 
 ### Robustness and privacy

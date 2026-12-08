@@ -487,7 +487,14 @@ def main():
     sender = None
     if conf["send_data"]:
         status.doing("connecting to the AMQ broker")
-        connection = connect_to_broker(conf)
+        try:
+            connection = connect_to_broker(conf)
+        except stomp.exception.StompException as e:
+            # exit 1, not 2: the broker may be reachable at the next start; nothing was read yet
+            logger.error("Could not connect to the AMQ broker %s:%s: %s", conf["amq_host"], conf["amq_port_tls"],
+                         str(e) or type(e).__name__)
+            source.close()
+            sys.exit(1)
         sender = AmqSender(connection)
 
     converter = WlcgConverter(conf, sender=sender, registry=registry, status=status)

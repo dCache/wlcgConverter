@@ -92,3 +92,47 @@ def test_main_connects_to_the_broker_and_disconnects_at_the_end(monkeypatch, tmp
         ("run", "AmqSender"),
         ("disconnect",),
     ]
+
+
+def test_unreachable_broker_exits_1_with_one_line(monkeypatch, tmp_path, caplog):
+    closed = []
+
+    class Unreachable:
+        def __init__(self, hosts, heartbeats=(0, 0)):
+            pass
+
+        def set_ssl(self, **kwargs):
+            pass
+
+        def connect(self, *args, **kwargs):
+            raise wlcgConverter.stomp.exception.ConnectFailedException()
+
+    class Source:
+        def __init__(self, **kwargs):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(wlcgConverter.stomp, "Connection12", Unreachable)
+    monkeypatch.setattr(wlcgConverter, "BillingConsumer", Source)
+    monkeypatch.setattr(wlcgConverter, "load_registry", lambda url, cache_file: None)
+    ca = tmp_path / "ca.pem"
+    ca.write_text("dummy")
+    raw = {"kafka_broker_incoming": ["localhost:9092"], "topic": "t", "instance": "i",
+           "server_site": "DESY-HH", "server_version": "10.2.5",
+           "send_data": True, "amq_host": "broker.example.org", "amq_port_tls": "61123",
+           "amq_topic": "/topic/test", "amq_ca_certs": str(ca), "username": "u", "password": "p",
+           "config::logging": {"version": 1, "disable_existing_loggers": False}}
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(raw))
+    monkeypatch.setattr(sys, "argv", ["wlcgConverter", str(config)])
+
+    with caplog.at_level(logging.INFO, logger="wlcgConverter"), pytest.raises(SystemExit) as exit_info:
+        wlcgConverter.main()
+    assert exit_info.value.code == 1
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert [r.getMessage() for r in errors] == [
+        "Could not connect to the AMQ broker broker.example.org:61123: ConnectFailedException"]
+    assert errors[0].exc_info is None
+    assert closed == [True]
