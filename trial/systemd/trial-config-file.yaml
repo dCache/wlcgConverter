@@ -1,0 +1,52 @@
+################### wlcgConverter config for a file input trial under systemd (see trial/README.md in the repository) ###################
+# Reads dCache's JSON billing files instead of Kafka. Nothing is sent to CERN: send_data is False.
+# Every converted record is written to /var/lib/wlcg_converter/file-output.json; the log goes to the
+# journal (journalctl -u wlcgConverter-file). Install it as /etc/wlcg_converter/wlcgConverter_file_config.yaml.
+# Fill in the values marked FILL IN. To compare with a Kafka trial on the same node, the values under
+# "This storage" must be the same as in the Kafka trial's config, or every record differs.
+
+# --- Input --------------------------------------------------------------------------------------------------------
+input: "file"
+billing_dir: "FILL-IN"                            # FILL IN: dCache's billing.text.dir, e.g. "/var/lib/dcache/billing"
+# The read positions are kept in /var/lib/wlcg_converter/billing_positions.json.
+
+# --- Output: nothing is sent ----------------------------------------------------------------------------------------
+protocol: "Xrootd"
+send_data: False
+local_dump: True
+verbose: False
+path_to_converted_json_file: "/var/lib/wlcg_converter/file-output.json"
+
+# --- This storage: the same values as in the Kafka trial's config ----------------------------------------------------
+instance: "trial-file"
+server_technology: "dcache"
+server_site: "DESY-HH"                            # FILL IN if different
+server_version: "FILL-IN"                         # FILL IN: the dCache release, quoted, e.g. "11.2.11"
+storage_instance: "FILL-IN"                       # FILL IN: the dCache instance name (otherwise it would be "trial-file")
+local_networks:                                   # FILL IN: the site's own networks
+  - "131.169.0.0/16"
+  - "2001:638:700::/48"
+file_name_strip_prefixes: []                      # optional, e.g. ["/pnfs/desy.de/cms/tier2"]
+
+scitags_url: "https://scitags.org/api.json"       # one download at startup
+scitags_cache_file: "/var/lib/wlcg_converter/scitags-file.json"
+
+config::logging:
+  version: 1
+  formatters:
+    simple:
+      format: "[%(name)s] - [%(levelname)s] - %(message)s"
+  handlers:
+    console:
+      class: logging.StreamHandler
+      level: INFO
+      formatter: simple
+      stream: ext://sys.stdout
+  loggers:
+    wlcgConverter:
+      level: INFO
+      handlers: [console]
+      propagate: no
+  root:
+    level: WARNING
+    handlers: [console]

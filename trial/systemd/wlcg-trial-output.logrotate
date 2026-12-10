@@ -1,7 +1,7 @@
-# Daily rotation of the trial output; install as /etc/logrotate.d/wlcg-trial-output.
+# Daily rotation of the trial outputs (Kafka and file input); install as /etc/logrotate.d/wlcg-trial-output.
 # The converter opens the output file for every record, so after the rename it starts a
 # new file by itself: no restart and no copytruncate needed.
-/var/lib/wlcg_converter/trial-output.json {
+/var/lib/wlcg_converter/trial-output.json /var/lib/wlcg_converter/file-output.json {
     daily
     dateext
     rotate 60

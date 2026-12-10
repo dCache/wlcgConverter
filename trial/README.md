@@ -2,6 +2,8 @@
 
 Run the v2 converter against the production Kafka billing topic **without sending anything to CERN**, then analyse what it wrote. It only reads from Kafka, and dCache is not touched.
 
+To try dCache's billing files as input instead, see [File input trial under systemd](#file-input-trial-under-systemd).
+
 You need:
 
 - a Linux host that can reach the dCache billing Kafka brokers
@@ -180,6 +182,96 @@ A systemd user service works too, but is less like production. Changes:
 - Start it with `systemctl --user enable --now wlcgConverter.service`.
 - `loginctl enable-linger <user>` is needed, so it keeps running after you log out; that can need an admin once.
 - Without the rotation file, run logrotate from your own crontab instead.
+
+## File input trial under systemd
+
+The converter reads dCache's JSON billing files instead of Kafka (`input: file`). Run it next to the Kafka trial on the same node: both see the same transfers, so comparing their outputs hour by hour tests the file input against Kafka. It also works alone, without the comparison. Nothing is sent to CERN.
+
+### 1. Check first
+
+- dCache writes JSON billing files: `billing.format.json = true` for the billing cell (dCache 10.0 or newer). The directory is `billing.text.dir`. With the text format the converter stops at once (exit code 2).
+- The node can read that directory, on the billing host or through a read-only mount. The files are named `billing-YYYY.MM.DD`, in `YYYY/MM/` folders or all in one folder. Check as the service user:
+
+```bash
+sudo -u wlcgconverter ls -lR <billing dir> | tail
+sudo -u wlcgconverter head -c 300 <billing dir>/<YYYY>/<MM>/billing-<YYYY.MM.DD>; echo   # must start with {
+```
+
+### 2. Install or update the code, as root
+
+From an up-to-date clone of the `trial-run` branch (`git pull`). On a node without the Kafka trial, first install as in step 2 of the Kafka trial above, without its config. Then:
+
+```bash
+cp -r wlcgConverterPackage/wlcgConverter.py wlcgConverterPackage/wlcg /opt/wlcgConverter/
+cp trial/compare_outputs.py trial/analyze_output.py /opt/wlcgConverter/
+/opt/wlcgConverter/venv/bin/python /opt/wlcgConverter/wlcgConverter.py --version   # wlcgConverter 2.0.0
+systemctl restart wlcgConverter.service        # if the Kafka trial runs: it continues on the new code
+```
+
+Second unit and config for the file input:
+
+```bash
+sed 's|wlcgConverter_config.yaml|wlcgConverter_file_config.yaml|' wlcgConverterPackage/wlcgConverter.service \
+    > /etc/systemd/system/wlcgConverter-file.service
+cp trial/systemd/trial-config-file.yaml /etc/wlcg_converter/wlcgConverter_file_config.yaml
+chown root:wlcgconverter /etc/wlcg_converter/wlcgConverter_file_config.yaml
+chmod 640 /etc/wlcg_converter/wlcgConverter_file_config.yaml
+cp trial/systemd/wlcg-trial-output.logrotate /etc/logrotate.d/wlcg-trial-output   # rotates both outputs
+```
+
+Fill in every `FILL IN` in `/etc/wlcg_converter/wlcgConverter_file_config.yaml`. For the comparison, `server_site`, `server_version`, `storage_instance`, `local_networks` and `file_name_strip_prefixes` must be the same as in the Kafka trial's config.
+
+### 3. Start
+
+```bash
+systemctl daemon-reload
+systemctl enable --now wlcgConverter-file.service
+journalctl -u wlcgConverter-file.service -n 20
+```
+
+At the first start it logs `No /var/lib/wlcg_converter/billing_positions.json yet: starting at the end of the billing files`: records already in the files are not read, only new ones. A warning `No billing files named billing-YYYY.MM.DD …` means `billing_dir` is wrong, or dCache has not written a file yet. A wrong setting stops it with exit code 2 and the journal names the setting.
+
+### 4. Watch, now and then
+
+```bash
+journalctl -u wlcgConverter-file.service --since today | grep -E "WARNING|ERROR"   # gone or shrunk files, stops
+systemctl kill -s USR1 wlcgConverter-file.service; journalctl -u wlcgConverter-file.service -n 1   # status now
+systemctl show -p NRestarts wlcgConverter-file.service
+ls -lh /var/lib/wlcg_converter/
+```
+
+Once an hour each converter logs a status line: messages read, records converted, the last committed batch and what it is doing. Things to try during the trial, one at a time, and to check in the comparison afterwards:
+
+- `systemctl stop`, wait a few minutes, `systemctl start`: it continues where it stopped, nothing missing.
+- `systemctl kill -s KILL wlcgConverter-file.service` (systemd restarts it after 30 s): nothing missing; up to one batch can be written twice.
+- The day change at local midnight: a `New billing file …` line, and no gap in the comparison.
+
+Unlike Kafka, the billing files keep everything: an outage loses nothing as long as the files stay. After a stop of more than a day it warns how many days it is behind and catches up.
+
+### 5. Compare with the Kafka trial
+
+The outputs rotate daily. Give the same days of both to the compare script, e.g. from `/var/lib/wlcg_converter`:
+
+```bash
+cd /var/lib/wlcg_converter
+python3 /opt/wlcgConverter/compare_outputs.py --kafka trial-output.json-20261215 --files file-output.json-20261215 \
+    > /root/compare-20261215.md
+```
+
+Compressed days (`.gz`) can be given as they are, and several days per side. Only full hours that both outputs cover are compared, by the records' `end_time` (UTC), so the first and last hour of a file are left out. The report has, per hour, the records of each side, how many match exactly, and how many are only on one side; for records that differ, the names of the fields that differ. It holds counts and field names only and can be shared. `--examples` also prints a few of the unmatched records: keep that version local. It needs about 200 MB of RAM and 10 seconds for a million records on each side (measured with synthetic records).
+
+What to expect: every hour matches, apart from a few records written twice after a kill (counted under "more than once"). `analyze_output.py` works on `file-output.json` as on the Kafka output.
+
+### 6. Stop and clean up
+
+```bash
+systemctl disable --now wlcgConverter-file.service
+rm /etc/systemd/system/wlcgConverter-file.service /etc/wlcg_converter/wlcgConverter_file_config.yaml
+systemctl daemon-reload
+rm /var/lib/wlcg_converter/file-output.json* /var/lib/wlcg_converter/billing_positions.json
+```
+
+For production with file input, the config goes to `/etc/wlcg_converter/wlcgConverter_config.yaml` and the normal unit `wlcgConverter.service` is used (see the repository's README). Keep `billing_positions.json` if the production converter should continue where the trial stopped; delete it to start at the end of the files.
 
 ## Later, before sending to CERN: certificate check
 
