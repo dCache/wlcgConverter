@@ -1,0 +1,15 @@
+# Weekly pull requests when a pinned dependency has a newer release
+version: 2
+updates:
+  - package-ecosystem: "pip"            # requirements.txt
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "docker"         # the Python base image in the Dockerfile
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "github-actions" # the actions used in .github/workflows
+    directory: "/"
+    schedule:
+      interval: "weekly"

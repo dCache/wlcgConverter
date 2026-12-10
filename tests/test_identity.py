@@ -37,6 +37,8 @@ def test_vo_from_subject(subject, expected):
     ([ORIGIN], "none"),                                 # anonymous
     ([], "none"),
     (POSIX + [ORIGIN], "unknown"),                      # e.g. Kerberos or password login
+    # dCache's own macaroons, seen with Https only; not counted as a token or X.509 login
+    (POSIX + [ORIGIN, "MacaroonPrincipal[a1b2c3d4]"], "unknown"),
 ])
 def test_auth_method(subject, expected):
     assert auth_method(subject) == expected
@@ -53,3 +55,10 @@ def test_identity_never_leaks_into_the_record(conf):
     text = repr(record)
     assert "/DC=" not in text and "CN=" not in text
     assert "usatlas" not in text and "atlasusr001" not in text
+
+
+def test_macaroon_never_leaks_into_the_record(conf):
+    subject = POSIX + [ORIGIN, "MacaroonPrincipal[a1b2c3d4]"]
+    record = build_record(billing_record(top={"subject": subject}), conf)
+    assert (record["vo"], record["auth_method"]) == ("unknown", "unknown")
+    assert "a1b2c3d4" not in repr(record)

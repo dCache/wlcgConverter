@@ -84,6 +84,7 @@ class Config(dict):
             raise ConfigError("obligatory settings missing: %s" % ", ".join(missing))
 
         if self["send_data"]:
+            self["amq_port_tls"] = self._port("amq_port_tls")
             for key in ("amq_ca_certs", "path_to_cert", "path_to_key"):
                 if key in self and not os.path.isfile(str(self[key])):
                     raise ConfigError("'%s': no such file: %s" % (key, self[key]))
@@ -112,6 +113,20 @@ class Config(dict):
             raise ConfigError("'%s' must be a quoted string, got %r" % (key, value))
         # a blank value means "use the default", like an empty one
         return value.strip() or default
+
+    def _port(self, key):
+        """The setting as a TCP port number; the example config quotes it, so "61123" counts too."""
+        value = self[key]
+        # True is an int in Python, but not a port
+        if isinstance(value, int) and not isinstance(value, bool):
+            port = value
+        elif isinstance(value, str) and value.strip().isdecimal():
+            port = int(value)
+        else:
+            port = 0
+        if not 1 <= port <= 65535:
+            raise ConfigError("'%s' must be a port number from 1 to 65535, got %r" % (key, value))
+        return port
 
     def _required(self, key, what):
         """Like _string, but a missing or blank value raises ConfigError, naming what to set."""

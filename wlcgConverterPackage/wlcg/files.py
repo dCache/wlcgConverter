@@ -74,10 +74,9 @@ class BillingFiles:
         self.marker = ('"%s"' % protocol).encode('utf-8')
         committed = self._load()
         if committed is None:
-            # first start: begin at the current end of every file, nothing old is sent
-            committed = {path: self._size(path) or 0 for path in self._find(None)}
-            self._save(committed)
-            logger.info("No %s yet: starting at the end of %d billing files.", self.positions_file, len(committed))
+            committed = self._first_start()
+        else:
+            self._report_catch_up(committed)
         self.committed = committed
         self.pending = dict(committed)
         # last seen size per file, to tell whether a vanished file still had unread lines
@@ -154,6 +153,39 @@ class BillingFiles:
                         if len(batch) >= self.batch_size:
                             break
         return offset
+
+    def _first_start(self):
+        """
+        Begin at the current end of the newest files, so nothing old is sent. Only the files
+        within KEEP_DAYS of the newest are recorded: older ones are never read again anyway.
+        """
+        found = self._find(None)
+        if not found:
+            logger.warning("No billing files named billing-YYYY.MM.DD in %s or its YYYY/MM folders: "
+                           "waiting for dCache to write one.", self.billing_dir)
+        else:
+            newest = file_date(found[-1])
+            found = [path for path in found if (newest - file_date(path)).days < KEEP_DAYS]
+        committed = {path: self._size(path) or 0 for path in found}
+        self._save(committed)
+        logger.info("No %s yet: starting at the end of the billing files (%d recorded).",
+                    self.positions_file, len(committed))
+        return committed
+
+    def _report_catch_up(self, committed):
+        """Warn when the saved positions are days behind: every file since then is read and sent."""
+        if not committed:
+            return
+        known = max(file_date(path) for path in committed)
+        found = self._find(known.strftime("%Y.%m"))
+        if not found:
+            return
+        days = (file_date(found[-1]) - known).days
+        # one day behind is a stop across midnight
+        if days > 1:
+            logger.warning("The read positions end at %s, %d days before the newest billing file: all records "
+                           "since then are read and sent. To start at the end of the files instead, stop the "
+                           "converter and delete %s.", known.isoformat(), days, self.positions_file)
 
     def _forget(self, path):
         """A file in the positions is gone (removed or compressed by the site)."""

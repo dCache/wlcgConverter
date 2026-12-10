@@ -390,3 +390,36 @@ def test_a_failed_save_becomes_billing_file_error(billing_dir, positions):
     os.rmdir(os.path.dirname(positions))
     with pytest.raises(files.BillingFileError, match="saving the read positions"):
         src.commit()
+
+
+# --- first start and catching up -----------------------------------------------------------------
+
+def test_the_first_start_records_only_the_newest_days(billing_dir, positions):
+    for day in ("2024/03/billing-2024.03.01", "2026/11/billing-2026.11.27", "2026/11/billing-2026.11.28", DAY1):
+        append(billing_dir, day, line(1))
+    source(billing_dir, positions)
+    assert sorted(saved(positions)) == ["2026/11/billing-2026.11.28", DAY1]
+
+
+def test_the_first_start_warns_when_no_billing_file_is_found(billing_dir, positions, caplog):
+    append(billing_dir, "billing-2026-11-22.json", line(1))
+    source(billing_dir, positions)
+    assert "No billing files named billing-YYYY.MM.DD in %s" % billing_dir in caplog.text
+
+
+def test_catching_up_several_days_is_reported(billing_dir, positions, caplog):
+    append(billing_dir, DAY1, line(1))
+    source(billing_dir, positions)
+    append(billing_dir, "2026/12/billing-2026.12.05", line(2))
+    src = source(billing_dir, positions)
+    assert "end at 2026-11-30, 5 days before the newest billing file" in caplog.text
+    assert "delete %s" % positions in caplog.text
+    assert ids(src.poll()) == [2]
+
+
+def test_a_stop_across_midnight_is_not_reported(billing_dir, positions, caplog):
+    append(billing_dir, DAY1, line(1))
+    source(billing_dir, positions)
+    append(billing_dir, DAY2, line(2))
+    source(billing_dir, positions)
+    assert "days before" not in caplog.text

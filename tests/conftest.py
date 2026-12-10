@@ -100,10 +100,21 @@ def no_network(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def restore_signal_handlers():
-    """main() installs its own SIGTERM/SIGINT handlers; give pytest its own back afterwards."""
+    """main() installs its own SIGTERM, SIGINT and SIGUSR1 handlers; give pytest its own back afterwards."""
     import signal
 
-    saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1)}
     yield
     for s, handler in saved.items():
         signal.signal(s, handler)
+
+
+@pytest.fixture(autouse=True)
+def restore_umask():
+    """main() sets a process-wide umask of 0077; give pytest its own back afterwards."""
+    import os
+
+    saved = os.umask(0o022)
+    os.umask(saved)
+    yield
+    os.umask(saved)

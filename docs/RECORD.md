@@ -55,7 +55,9 @@ In the source column, `mi` stands for `moverInfo` and `pi` for `moverInfo.protoc
 
 **File name.** `file_name` is `file_path` with the longest matching prefix from `file_name_strip_prefixes` removed, keeping the leading `/`: with the prefix `/pnfs/desy.de/cms/tier2`, `/pnfs/desy.de/cms/tier2/store/data/x.root` becomes `/store/data/x.root`. Prefixes match whole path components only, so `/a/b` does not match `/a/bc/x.root`. When no prefix matches, or none is configured, `file_name` is `file_path`.
 
-**Status.** `status_code` and `error_message` come from the door's `status`, the final result of the request. When it has no code, the pool's `mi.status` is used.
+**Sizes and times.** `file_size` and `transferred_volume` are sent as dCache bills them; `transferred_volume` can be larger than `file_size` (about 0.1-0.5 % of the records). Durations are not capped: a transfer can run for days, and `start_time` is then that much earlier than `end_time`.
+
+**Status.** `status_code` and `error_message` come from the door's `status`, the final result of the request. When it has no code, the pool's `mi.status` is used. `error_message` is sent whole, however long.
 
 **VO.** The VO comes from the VOMS FQANs in the billing `subject`: the VO of the primary FQAN (`FQANPrincipal[/cms,primary]` → `cms`), else of the first FQAN, in lowercase. Groups and roles are not included. Without an FQAN, `vo` is the experiment of the SciTag (see SciTag), except the registry's generic `default` experiment. Otherwise `vo` is `unknown`.
 
@@ -71,6 +73,8 @@ The registry is loaded once, when the converter starts: from `scitags_url`, else
 | otherwise, a DN or an `FQANPrincipal` | `x509` |
 | only `Origin` entries, or nothing | `none` |
 | anything else, or no `subject` | `unknown` |
+
+dCache's own macaroons (`MacaroonPrincipal`) count as `unknown`; they are seen with Https only.
 
 ## Configuration
 
